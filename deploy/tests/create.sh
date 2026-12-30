@@ -2,9 +2,17 @@
 set -e
 clustername=${1:-dev}
 dockerfile=${CUSTOMDOCKERFILE:-build/Dockerfile}
-command -v kind >/dev/null 2>&1 || { echo >&2 "Kind not installed.  Aborting."; exit 1; }
-command -v kubectl >/dev/null 2>&1 || { echo >&2 "Kubectl not installed.  Aborting."; exit 1; }
 DIR=$(dirname "$0")
+# `task tools-install` installs the pinned kind under /<TMP>/kind/<version>/,
+# the same layout the CI runner uses. Fall back to PATH only when absent.
+KIND_VERSION=$(sed -n 's/^ *KIND_VERSION: *//p' "$DIR/../../taskfile/.tools.yml" 2>/dev/null)
+KIND_BIN=${KIND_BIN:-/"${TMP:-tmp}"/kind/$KIND_VERSION/kind}
+if ! command -v "$KIND_BIN" >/dev/null 2>&1; then
+  command -v kind >/dev/null 2>&1 || { echo >&2 "Kind not installed.  Aborting."; exit 1; }
+  KIND_BIN=kind
+  echo >&2 "using kind from PATH: $(command -v kind)"
+fi
+command -v kubectl >/dev/null 2>&1 || { echo >&2 "Kubectl not installed.  Aborting."; exit 1; }
 
 printf %80s |tr " " "="; echo ""
 if [ -n "${CI_ENV}" ]; then
@@ -18,23 +26,23 @@ if [ -n "${CI_ENV}" ]; then
   fi
 
   echo "loading image of ingress controller in kind"
-  kind load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
+  "$KIND_BIN" load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
 elif [ -n "${K8S_IC_STABLE}" ]; then
-  kind delete cluster --name $clustername
-  kind create cluster --name $clustername --config $DIR/kind-config.yaml
+  "$KIND_BIN" delete cluster --name $clustername
+  "$KIND_BIN" create cluster --name $clustername --config $DIR/kind-config.yaml
 
   echo "using last stable image for ingress controller"
   docker pull haproxytech/kubernetes-ingress:latest
-  kind load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
+  "$KIND_BIN" load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
 else
-  kind delete cluster --name $clustername
-  kind create cluster --name $clustername --config $DIR/kind-config.yaml
+  "$KIND_BIN" delete cluster --name $clustername
+  "$KIND_BIN" create cluster --name $clustername --config $DIR/kind-config.yaml
 
   echo "building image for ingress controller"
   docker build -t haproxytech/kubernetes-ingress -f "${dockerfile}" .
 
   echo "loading image of ingress controller in kind"
-  kind load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
+  "$KIND_BIN" load docker-image haproxytech/kubernetes-ingress:latest  --name=$clustername
 fi
 
 printf %80s |tr " " "="; echo ""
@@ -46,9 +54,9 @@ else
   docker build --build-arg TARGETPLATFORM="linux/amd64" -t haproxytech/proxy-protocol -f deploy/tests/images/proxy-protocol/Dockerfile deploy/tests/images/proxy-protocol
 fi
 echo "loading image http-echo in kind"
-kind load docker-image haproxytech/http-echo:latest --name=$clustername
+"$KIND_BIN" load docker-image haproxytech/http-echo:latest --name=$clustername
 echo "loading image proxy-protocol in kind"
-kind load docker-image haproxytech/proxy-protocol:latest --name=$clustername
+"$KIND_BIN" load docker-image haproxytech/proxy-protocol:latest --name=$clustername
 
 printf %80s |tr " " "="; echo ""
 echo "Create HAProxy namespace ..."
@@ -59,50 +67,14 @@ kubectl apply -f $DIR/../../deploy/tests/config/crd/rbac.yaml
 kubectl apply -f $DIR/../../deploy/tests/config/crd/job-crd.yaml
 kubectl wait --for=condition=complete --timeout=60s job/haproxy-ingress-crd -n haproxy-controller
 
-if [ "$EXPERIMENTAL_GWAPI" = "1" ]; then
-  printf %80s |tr " " "="; echo ""
-  echo "Install experimental GWAPI ..."
-  kubectl apply -f $DIR/../../deploy/tests/config/experimental/gwapi.experimental.yaml
-  printf %80s |tr " " "="; echo ""
-  echo "Install GWAPI resources..."
-  echo "kubectl wait --for=condition=ready --timeout=5m pod -l name=gateway-api-admission-server -n gateway-system"
-  ####################################################
-  COUNTER=0
-  while [  $COUNTER -lt 150 ]; do
-      FAILED_GWAPI=0
-      kubectl wait --for=condition=ready --timeout=5m pod -l name=gateway-api-admission-server -n gateway-system || FAILED_GWAPI=1
-      if [ "$FAILED_GWAPI" = "1" ]; then
-        COUNTER=`expr $COUNTER + 1`
-        sleep 1
-      else
-        COUNTER=151
-      fi
-  done
-  ####################################################
-  kubectl wait --for=condition=ready --timeout=5m pod -l name=gateway-api-admission-server -n gateway-system
-  printf %80s |tr " " "="; echo ""
-  kubectl apply -f $DIR/../../deploy/tests/config/experimental/gwapi-resources.yaml
-  kubectl apply -f $DIR/../../deploy/tests/config/experimental/gwapi-echo-app.yaml
-fi
-
 printf %80s |tr " " "="; echo ""
 echo "deploying Ingress Controller ..."
 kubectl apply -f $DIR/config/1.rbac.yaml
-if [ "$EXPERIMENTAL_GWAPI" = "1" ]; then
-  printf %80s |tr " " "="; echo ""
-  echo "Install GWAPI resources..."
-  kubectl apply -f deploy/tests/config/experimental/gwapi-rbac.yaml
-  printf %80s |tr " " "="; echo ""
-fi
 kubectl apply -f $DIR/config/2.configmap.yaml
+kubectl apply -f $DIR/config/2.1.global.yaml
 kubectl apply -f $DIR/config/2.2.ingressclass.yaml
 
-if [ "$EXPERIMENTAL_GWAPI" = "1" ]; then
-  echo "Adding gateway-controller-name to IC config"
-  cat deploy/tests/config/3.ingress-controller.yaml | sed 's#ingress.class=haproxy#&\n            - --gateway-controller-name=haproxy.org/gateway-controller#g' | kubectl apply -f -
-else
-  kubectl apply -f $DIR/config/3.ingress-controller.yaml
-fi
+kubectl apply -f $DIR/config/3.ingress-controller.yaml
 kubectl apply -f $DIR//config/echo-app.yaml
 printf %80s |tr " " "="; echo ""
 

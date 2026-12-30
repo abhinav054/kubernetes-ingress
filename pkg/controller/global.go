@@ -67,6 +67,15 @@ func (c *HAProxyController) globalCfg() {
 	if err != nil {
 		logger.Errorf("Global logging: %s", err)
 	}
+	if newGlobal != nil {
+		ref := annotations.ModelRef(store.CRKindGlobal, "cr-global", c.podNamespace, c.store.ConfigMaps.Main.Annotations)
+		if c.store.CRDisabled(ref) {
+			logger.Warningf("%s rejected by HAProxy, falling back to annotations", ref)
+			newGlobal, newLg = nil, nil
+		} else {
+			c.store.SectionsFromCR[annotations.Section{Kind: annotations.SectionGlobal}.Key()] = ref
+		}
+	}
 	if newGlobal == nil {
 		newGlobal = &models.Global{
 			GlobalBase: models.GlobalBase{},
@@ -102,7 +111,7 @@ func (c *HAProxyController) globalCfg() {
 		logger.Error(err)
 		instance.Reload("Global log targets updated: %+v", utils.JSONDiff(diff))
 	}
-	c.globalCfgSnipp()
+	c.frontendCustomAnnotations()
 }
 
 func normalizeTuneOptions(global *models.Global) {
@@ -110,23 +119,18 @@ func normalizeTuneOptions(global *models.Global) {
 	global.TuneSslOptions = utils.NilIfZero(global.TuneSslOptions)
 }
 
-func (c *HAProxyController) globalCfgSnipp() {
+func (c *HAProxyController) frontendCustomAnnotations() {
 	var err error
-	for _, a := range c.annotations.GlobalCfgSnipp() {
+	for _, a := range c.annotations.FrontendCustomAnnotations() {
 		err = a.Process(c.store, c.store.ConfigMaps.Main.Annotations)
 		if err != nil {
 			logger.Errorf("annotation %s: %s", a.GetName(), err)
 		}
 	}
-	updatedSnipp, errSnipp := annotations.UpdateGlobalCfgSnippet(c.haproxy)
-	logger.Error(errSnipp)
-	instance.ReloadIf(len(updatedSnipp) != 0,
-		"Global config-snippet updated: %s", strings.Join(updatedSnipp, "\n"))
-
-	updatedSnipp, errSnipp = annotations.UpdateFrontendCfgSnippet(c.haproxy, "http", "https", "stats")
-	logger.Error(errSnipp)
-	instance.ReloadIf(len(updatedSnipp) != 0,
-		"Frontend config-snippet updated: %s", strings.Join(updatedSnipp, "\n"))
+	updated, errUpdated := annotations.UpdateFrontendCustomAnnotations(c.haproxy, "http", "https", "stats")
+	logger.Error(errUpdated)
+	instance.ReloadIf(len(updated) != 0,
+		"Frontend custom annotations updated: %s", strings.Join(updated, "\n"))
 }
 
 func (c *HAProxyController) defaultsCfg() {
@@ -139,6 +143,15 @@ func (c *HAProxyController) defaultsCfg() {
 	newDefaults, err = annotations.ModelDefaults("cr-defaults", c.podNamespace, c.store, c.store.ConfigMaps.Main.Annotations)
 	if err != nil {
 		logger.Errorf("Defaults config: %s", err)
+	}
+	if newDefaults != nil {
+		ref := annotations.ModelRef(store.CRKindDefaults, "cr-defaults", c.podNamespace, c.store.ConfigMaps.Main.Annotations)
+		if c.store.CRDisabled(ref) {
+			logger.Warningf("%s rejected by HAProxy, falling back to annotations", ref)
+			newDefaults = nil
+		} else {
+			c.store.SectionsFromCR[annotations.Section{Kind: annotations.SectionDefaults, Name: constants.DefaultsSectionName}.Key()] = ref
+		}
 	}
 	if newDefaults == nil {
 		newDefaults = &models.Defaults{}
@@ -253,6 +266,11 @@ func (c *HAProxyController) handleDefaultLocalService() {
 
 // handleDefaultCert configures default/fallback HAProxy certificate to use for client HTTPS requests.
 func (c *HAProxyController) handleDefaultCert() {
+	if common.IsSet("ssl-certificate", c.store.ConfigMaps.Main.Annotations) {
+		utils.Once("deprecation-ssl-certificate", func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version", "ssl-certificate")
+		})
+	}
 	secret, err := annotations.Secret("ssl-certificate", c.podNamespace, c.store, c.store.ConfigMaps.Main.Annotations)
 	if err != nil {
 		logger.Errorf("default certificate: %s", err)

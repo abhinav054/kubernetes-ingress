@@ -23,6 +23,7 @@ import (
 
 	v3 "github.com/haproxytech/kubernetes-ingress/crs/api/ingress/v3"
 	"github.com/haproxytech/kubernetes-ingress/pkg/annotations"
+	"github.com/haproxytech/kubernetes-ingress/pkg/annotations/common"
 	serviceann "github.com/haproxytech/kubernetes-ingress/pkg/annotations/service"
 	"github.com/haproxytech/kubernetes-ingress/pkg/controller/constants"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy"
@@ -75,6 +76,11 @@ func New(k store.K8s, path *store.IngressPath, certs certs.Certificates, tcpServ
 	a := make([]map[string]string, 1, 3)
 	a[0] = service.Annotations
 	a = append(a, annList...)
+	if common.IsSet("standalone-backend", a...) {
+		utils.Once("deprecation-standalone-backend", func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version", "standalone-backend")
+		})
+	}
 	var standalone bool
 	for _, anns := range a {
 		standalone = len(anns) != 0 && anns["standalone-backend"] == "true"
@@ -137,7 +143,7 @@ func (s *Service) GetBackendName() (name string, err error) {
 	resourceNamespace := s.resource.Namespace
 	prefixSvc := "svc_"
 	resourceName := prefixSvc + s.resource.Name
-	if s.IsStandalone() && s.ingress != nil && s.ingress.Name != "" {
+	if s.hasStandaloneBackend() {
 		resourceName = s.ingress.Name + "_" + prefixSvc + s.resource.Name
 		resourceNamespace = s.ingress.Namespace
 	}
@@ -202,16 +208,16 @@ func (s *Service) HandleBackend(storeK8s store.K8s, client api.HAProxyClient, a 
 	// TCP checks
 	tcpchecks.PopulateBackend(client, newBackend.BackendBase.Name, newBackend.TCPCheckRuleList)
 
-	// config-snippet: backend
-	backendCfgSnippetHandler := annotations.NewCfgSnippet(
-		annotations.ConfigSnippetOptions{
-			Name:    "backend-config-snippet",
+	// custom annotations: backend
+	backendCustomAnnotations := annotations.NewCustomAnnotations(
+		annotations.CustomAnnotationsOptions{
+			Name:    "backend-custom-annotations",
 			Backend: utils.PtrString(newBackend.BackendBase.Name),
 			Ingress: s.ingress,
 		},
 	)
-	backendCfgSnippetHandler.SetService(s.resource)
-	logger.Error(backendCfgSnippetHandler.Process(storeK8s, s.annotations...))
+	backendCustomAnnotations.SetService(s.resource)
+	logger.Error(backendCustomAnnotations.Process(storeK8s, s.annotations...))
 	return err
 }
 
@@ -231,15 +237,25 @@ func isServersToEdit(oldBackend models.Backend, newBackend models.Backend) bool 
 }
 
 // getBackendModel checks for a corresponding custom resource before falling back to annotations
-func (s *Service) getBackendModel(store store.K8s, a annotations.Annotations, client api.HAProxyClient) (backend *v3.BackendSpec, err error) {
+func (s *Service) getBackendModel(k store.K8s, a annotations.Annotations, client api.HAProxyClient) (backend *v3.BackendSpec, err error) {
 	// Backend mode
 	mode := "http"
 	if s.modeTCP {
 		mode = "tcp"
 	}
 	// get/create backend Model
-	backend, err = annotations.ModelBackend("cr-backend", s.resource.Namespace, store, s.annotations...)
+	backend, err = annotations.ModelBackend("cr-backend", s.resource.Namespace, k, s.annotations...)
 	logger.Warning(err)
+	var crRef *store.CRRef
+	if backend != nil {
+		ref := annotations.ModelRef(store.CRKindBackend, "cr-backend", s.resource.Namespace, s.annotations...)
+		crRef = &ref
+		if k.CRDisabled(ref) {
+			logger.Warningf("service '%s/%s': %s rejected by HAProxy, falling back to annotations", s.resource.Namespace, s.resource.Name, ref)
+			backend = nil
+			crRef = nil
+		}
+	}
 	if backend != nil {
 		// Deep-copy the CR object before mutating it: multiple services may share the
 		// same cr-backend annotation and therefore the same *v3.BackendSpec pointer in
@@ -259,8 +275,8 @@ func (s *Service) getBackendModel(store store.K8s, a annotations.Annotations, cl
 				},
 			},
 		}
-		for _, a := range a.Backend(&backend.Backend, store, s.certs) {
-			err = a.Process(store, s.annotations...)
+		for _, a := range a.Backend(&backend.Backend, k, s.certs) {
+			err = a.Process(k, s.annotations...)
 			if err != nil {
 				logger.Errorf("service '%s/%s': annotation '%s': %s", s.resource.Namespace, s.resource.Name, a.GetName(), err)
 			}
@@ -275,7 +291,7 @@ func (s *Service) getBackendModel(store store.K8s, a annotations.Annotations, cl
 		// the DynamicCookieKey block below. Service takes precedence over ConfigMap
 		// (GetValue returns the first source where the key is set).
 		cookieAnn := serviceann.NewCookie("cookie-persistence", &backend.Backend)
-		if cookieErr := cookieAnn.Process(store, s.resource.Annotations, store.ConfigMaps.Main.Annotations); cookieErr != nil {
+		if cookieErr := cookieAnn.Process(k, s.resource.Annotations, k.ConfigMaps.Main.Annotations); cookieErr != nil {
 			logger.Errorf("service '%s/%s': annotation '%s': %s", s.resource.Namespace, s.resource.Name, cookieAnn.GetName(), cookieErr)
 		}
 	}
@@ -285,6 +301,9 @@ func (s *Service) getBackendModel(store store.K8s, a annotations.Annotations, cl
 	backend.BackendBase.Name, err = s.GetBackendName()
 	if err != nil {
 		return nil, err
+	}
+	if crRef != nil {
+		k.SectionsFromCR[annotations.Section{Kind: annotations.SectionBackend, Name: backend.BackendBase.Name}.Key()] = *crRef
 	}
 
 	servers, err := client.BackendServersGet(backend.BackendBase.Name)

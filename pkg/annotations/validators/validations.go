@@ -18,6 +18,9 @@ import (
 	"github.com/google/cel-go/common/types"
 	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	"gopkg.in/yaml.v3"
+
+	"github.com/haproxytech/kubernetes-ingress/pkg/annotations/common"
+	"github.com/haproxytech/kubernetes-ingress/pkg/utils"
 )
 
 // AnnType defines the type of annotation used in the validation rules.
@@ -199,6 +202,38 @@ func (v *Validator) Set(prefix string, config Config) error {
 	return nil
 }
 
+// Clear drops every rule and the prefix, as before any rules were set.
+func (v *Validator) Clear() {
+	mu.Lock()
+	defer mu.Unlock()
+	validator.config = Config{}
+	validator.prefix = ""
+	validator.prefixes = annotationsPrefixes
+	v.compiledRules = make(map[string]cel.Program)
+}
+
+// parseDuration accepts the same duration syntax as the built-in annotation
+// parsers: Go durations, plus a trailing 'd' and a bare value read as milliseconds.
+func parseDuration(rawValue string) (time.Duration, error) {
+	if d, err := time.ParseDuration(rawValue); err == nil {
+		return d, nil
+	}
+	milliseconds, err := utils.ParseTime(rawValue)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(*milliseconds) * time.Millisecond, nil
+}
+
+// parseBool accepts the boolean spellings the built-in annotations accept,
+// including the deprecated on/off and enabled/disabled forms.
+func parseBool(rawValue, name string) (bool, error) {
+	if b, err := strconv.ParseBool(rawValue); err == nil {
+		return b, nil
+	}
+	return utils.GetBoolValue(rawValue, name)
+}
+
 // ValidateInput takes a rule name and a raw string value,
 // parses the value according to the rule's type,
 // and evaluates it against the corresponding CEL expression.
@@ -232,7 +267,7 @@ func (v *Validator) ValidateInput(ruleName string, rawValue string, section stri
 	switch rule.Type {
 	case DurationType:
 		// Parse the string into a Go time.Duration.
-		goDuration, parseErr := time.ParseDuration(rawValue)
+		goDuration, parseErr := parseDuration(rawValue)
 		if parseErr != nil {
 			return fmt.Errorf("invalid duration format for '%s': %w", rawValue, parseErr)
 		}
@@ -256,7 +291,7 @@ func (v *Validator) ValidateInput(ruleName string, rawValue string, section stri
 		celValue = types.Uint(uintValue)
 	case BoolType:
 		// Parse the string into a boolean.
-		boolValue, parseErr := strconv.ParseBool(rawValue)
+		boolValue, parseErr := parseBool(rawValue, ruleName)
 		if parseErr != nil {
 			return fmt.Errorf("invalid boolean format for '%s': %w", rawValue, parseErr)
 		}
@@ -333,6 +368,9 @@ func (v *Validator) GetResult(ruleName string, value string, envValues map[strin
 	if !ok {
 		return "", fmt.Errorf("no validation rule found for '%s'", ruleName)
 	}
+	if err := checkRuleValue(rule.Type, value); err != nil {
+		return "", fmt.Errorf("rule '%s': %w", ruleName, err)
+	}
 	// Check if the rule has a pattern defined
 	if rule.Template == "" {
 		return ruleName + " " + value, nil
@@ -387,6 +425,51 @@ func (v *Validator) GetResult(ruleName string, value string, envValues map[strin
 	return result.String(), nil
 }
 
+// checkRuleValue rejects tenant input that would break out of the rendered
+// directive: HAProxy starts a comment at '#' even mid-token, and CR/LF split
+// the value into several directives. A JSON document may span lines, only its
+// string fields are checked.
+func checkRuleValue(ruleType AnnType, value string) error {
+	if ruleType != JSONType {
+		return checkTenantString(value)
+	}
+	var jsonData map[string]any
+	if err := json.Unmarshal([]byte(value), &jsonData); err != nil {
+		return nil // GetResult reports the malformed JSON
+	}
+	return checkTenantValue(jsonData)
+}
+
+func checkTenantValue(value any) error {
+	switch v := value.(type) {
+	case string:
+		return checkTenantString(v)
+	case []any:
+		for _, item := range v {
+			if err := checkTenantValue(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			if err := checkTenantString(key); err != nil {
+				return err
+			}
+			if err := checkTenantValue(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkTenantString(value string) error {
+	if common.HasCommentChar(value) || common.HasControlChar(value) {
+		return fmt.Errorf("value %q contains '#' or a control character", value)
+	}
+	return nil
+}
+
 // FilterValues is a struct that holds the filter values for the GetSortedAnnotationKeys method
 type FilterValues struct {
 	Section   string
@@ -432,9 +515,8 @@ func (v *Validator) GetSortedAnnotationKeys(annotations map[string]string, filte
 			}
 		}
 
-		if len(rule.Namespaces) > 0 && filters.Namespace != "" {
-			found := slices.Contains(rule.Namespaces, filters.Namespace)
-			if !found {
+		if len(rule.Namespaces) > 0 {
+			if filters.Namespace == "" || !slices.Contains(rule.Namespaces, filters.Namespace) {
 				continue
 			}
 		}

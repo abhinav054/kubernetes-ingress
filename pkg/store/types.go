@@ -102,6 +102,9 @@ type RuntimeBackend struct {
 	Name            string
 	HAProxySrvs     map[string]*HAProxySrv
 	DynUpdateFailed bool
+	// Referenced keeps an empty, still-rendered backend's identity available for
+	// runtime additions when endpoints return. Successful Clean resets it.
+	Referenced bool
 }
 
 // Namespace is useful data from k8s structures about namespace
@@ -114,10 +117,6 @@ type Namespace struct {
 	HAProxyRuntime           map[string]map[string]*RuntimeBackend            // service -> portName -> Backend
 	HAProxyRuntimeStandalone map[string]map[string]map[string]*RuntimeBackend // service -> portName -> backendName -> Backend
 	CRs                      *CustomResources
-	Gateways                 map[string]*Gateway
-	TCPRoutes                map[string]*TCPRoute
-	ReferenceGrants          map[string]*ReferenceGrant
-	Labels                   map[string]string
 	Name                     string
 	Status                   Status
 	Relevant                 bool
@@ -171,7 +170,7 @@ type Ingress struct {
 
 // IngressTLS describes the transport layer security associated with an Ingress.
 type IngressTLS struct {
-	Host       string
+	Hosts      []string
 	SecretName string
 }
 
@@ -203,114 +202,12 @@ type IngressCore struct {
 	Annotations    map[string]string
 	Rules          map[string]*IngressRule
 	DefaultBackend *IngressPath
-	TLS            map[string]*IngressTLS
+	TLS            []*IngressTLS
 	APIVersion     string // Required for K8s.UpdateIngressStatus to select proper versioned Client Set
 	Namespace      string
 	Name           string
 	Class          string
 	CreationTime   time.Time
-}
-
-type GatewayClass struct {
-	Description    *string
-	Name           string
-	ControllerName string
-	Status         Status
-	Generation     int64
-}
-
-type Gateway struct {
-	Namespace        string
-	Name             string
-	GatewayClassName string
-	Status           Status
-	Listeners        []Listener
-	Generation       int64
-}
-type Listener struct {
-	Hostname      *string
-	AllowedRoutes *AllowedRoutes
-	Name          string
-	Protocol      string
-	GwNamespace   string
-	GwName        string
-	Port          int32
-}
-
-type AllowedRoutes struct {
-	Namespaces *RouteNamespaces
-	Kinds      []RouteGroupKind
-}
-
-type RouteGroupKind struct {
-	Group *string
-	Kind  string
-}
-
-type RouteNamespaces struct {
-	From     *string
-	Selector *LabelSelector
-}
-
-type TCPRoute struct {
-	CreationTime time.Time
-	Name         string
-	Namespace    string
-	Status       Status
-	BackendRefs  []BackendRef
-	ParentRefs   []ParentRef
-	Generation   int64
-}
-
-type BackendRef struct {
-	Namespace *string
-	Port      *int32
-	Weight    *int32
-	Group     *string
-	Kind      *string
-	Name      string
-}
-type LabelSelector struct {
-	MatchLabels      map[string]string
-	MatchExpressions []LabelSelectorRequirement
-}
-
-type LabelSelectorRequirement struct {
-	Key      string
-	Operator string
-	Values   []string
-}
-
-type TCPRoutes []TCPRoute
-
-type ParentRef struct {
-	Namespace   *string
-	SectionName *string
-	Port        *int32
-	Group       string
-	Kind        string
-	Name        string
-}
-
-type ReferenceGrant struct {
-	Namespace  string
-	Name       string
-	Status     Status
-	From       []ReferenceGrantFrom
-	To         []ReferenceGrantTo
-	Generation int64
-}
-
-type ReferenceGrantFrom struct {
-	Group     string
-	Kind      string
-	Namespace string
-}
-
-type ReferenceGrantTo struct {
-	Name  *string
-	Group string
-	Kind  string
 }
 
 // BackendOwner records which ingress constituted a backend during the current

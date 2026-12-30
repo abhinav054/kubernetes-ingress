@@ -42,6 +42,11 @@ func (a ResSetCORSAnn) GetName() string {
 }
 
 func (a ResSetCORSAnn) Process(k store.K8s, annotations ...map[string]string) (err error) {
+	if common.IsSet(a.name, annotations...) {
+		utils.Once("deprecation-"+a.name, func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version", a.name)
+		})
+	}
 	input := common.GetValue(a.GetName(), annotations...)
 	if input == "" {
 		return nil
@@ -65,9 +70,17 @@ func (a ResSetCORSAnn) Process(k store.K8s, annotations ...map[string]string) (e
 		if a.parent.acl == "" {
 			return err
 		}
+		input = strings.TrimSpace(input)
+		// A leading '-' is an ACL flag that can swallow the closing brace.
+		if word, ok := common.UnquotedWord(input); !ok || word == "{" || word == "}" || strings.HasPrefix(word, "-") {
+			return fmt.Errorf("incorrect value in %s annotation: expected one regex token", a.name)
+		}
 		// Access-Control-Allow-Origin = *
 		origin := "*"
 		if input != "*" {
+			if !common.ValidRegex(common.RegexACL, input) {
+				return fmt.Errorf("incorrect value in %s annotation: HAProxy rejects the regex", a.name)
+			}
 			// Access-Control-Allow-Origin = <origin>
 			// only origins in the annotation
 			a.parent.acl = fmt.Sprintf("{ var(txn.%s) -m reg %s }", corsVarName, input)
@@ -107,6 +120,16 @@ func (a ResSetCORSAnn) Process(k store.K8s, annotations ...map[string]string) (e
 			return err
 		}
 		input = strings.Join(strings.Fields(input), "") // strip spaces
+		for _, header := range strings.Split(input, ",") {
+			if !common.ValidHeaderName(header) || strings.ContainsAny(header, "'$#") {
+				return fmt.Errorf("incorrect header name in %s annotation", a.name)
+			}
+		}
+		// A header name may hold '%', which starts a format expression.
+		if strings.ContainsRune(input, '%') &&
+			!common.ValidRule(common.FrontendRule, "http-after-response set-header Access-Control-Allow-Headers "+common.EnsureQuoted(input)) {
+			return fmt.Errorf("incorrect header name in %s annotation: HAProxy rejects the value", a.name)
+		}
 		a.parent.rules.Add(rules.SetHdr{
 			HdrName:       "Access-Control-Allow-Headers",
 			HdrFormat:     common.EnsureQuoted(input),

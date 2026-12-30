@@ -15,9 +15,11 @@
 package ingress
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/haproxytech/kubernetes-ingress/pkg/annotations"
+	"github.com/haproxytech/kubernetes-ingress/pkg/annotations/common"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy/certs"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy/rules"
@@ -25,6 +27,7 @@ import (
 	"github.com/haproxytech/kubernetes-ingress/pkg/secret"
 	"github.com/haproxytech/kubernetes-ingress/pkg/service"
 	"github.com/haproxytech/kubernetes-ingress/pkg/store"
+	"github.com/haproxytech/kubernetes-ingress/pkg/utils"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -126,24 +129,6 @@ func (i *Ingress) handlePath(k store.K8s, h haproxy.HAProxy, host string, path *
 	} else if owner.Ingress != i.fqn() && !i.servableWithBackendOwnedByOther(owner, backendName, sslPassthrough) {
 		return false, nil
 	}
-	// If we've got a standalone ingress, put an adhoc RuntimeBackend in HAProxyRuntimeStandalone
-	// This RuntimeBackend will be used for runtime update of server lists(enpoints) in EventEndpoints
-	if svc.IsStandalone() {
-		ns := k.GetNamespace(i.resource.Namespace)
-		svcHAProxyRuntimeStandalone := ns.HAProxyRuntimeStandalone[svc.GetResource().Name]
-		if svcHAProxyRuntimeStandalone == nil {
-			svcHAProxyRuntimeStandalone = map[string]map[string]*store.RuntimeBackend{}
-			ns.HAProxyRuntimeStandalone[svc.GetResource().Name] = svcHAProxyRuntimeStandalone
-		}
-		runtimeBackends := svcHAProxyRuntimeStandalone[path.SvcPortResolved.Name]
-		if runtimeBackends == nil {
-			runtimeBackends = map[string]*store.RuntimeBackend{}
-			svcHAProxyRuntimeStandalone[path.SvcPortResolved.Name] = runtimeBackends
-		}
-		if runtimeBackends[backendName] == nil {
-			runtimeBackends[backendName] = &store.RuntimeBackend{Name: backendName}
-		}
-	}
 	// Route
 	ingRoute := route.Route{
 		Host:           host,
@@ -153,6 +138,11 @@ func (i *Ingress) handlePath(k store.K8s, h haproxy.HAProxy, host string, path *
 		SSLPassthrough: sslPassthrough,
 	}
 
+	if common.IsSet("route-acl", svc.GetResource().Annotations) {
+		utils.Once("deprecation-route-acl", func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version", "route-acl")
+		})
+	}
 	routeACLAnn := a.String("route-acl", svc.GetResource().Annotations)
 	if routeACLAnn == "" {
 		i.reportRouteKeyCollisions(k, ingRoute)
@@ -257,6 +247,10 @@ func HandleCfgMapAnnotations(k store.K8s, h haproxy.HAProxy, a annotations.Annot
 		}
 	}
 	declareRules(result, h, false)
+	// Annotations set on the ConfigMap apply to every route of every host, so the
+	// path-scoped ones expose the same limitation as on a single ingress, only more
+	// broadly: warn once, naming the ConfigMap.
+	warnConfigMapPathScopedSecurity(k.ConfigMaps.Main)
 }
 
 // ruleIDs returns the ids of the rules of list, in order and without duplicates: the same
@@ -313,7 +307,6 @@ func (i *Ingress) Update(k store.K8s, h haproxy.HAProxy, a annotations.Annotatio
 	// deterministic in HAProxyController.setIngressDefaultBackend.
 	// Ingress secrets
 	logger.Tracef("Ingress '%s/%s': processing secrets...", i.resource.Namespace, i.resource.Name)
-	secretManager := secret.NewManager(k, h)
 	for _, tls := range i.resource.TLS {
 		if tls.SecretName == "" {
 			continue
@@ -324,7 +317,9 @@ func (i *Ingress) Update(k store.K8s, h haproxy.HAProxy, a annotations.Annotatio
 			OwnerType:  secret.OWNERTYPE_INGRESS,
 			OwnerName:  i.resource.Name,
 		}
-		secretManager.Store(sec)
+		if _, err := secret.Add(k, h.Certificates, sec); err != nil {
+			logger.Warning(err)
+		}
 	}
 	// Ingress annotations
 	if len(i.resource.Rules) == 0 {
@@ -353,6 +348,7 @@ func (i *Ingress) Update(k store.K8s, h haproxy.HAProxy, a annotations.Annotatio
 	// order in a frontend, which stays the order the ingresses are walked in.
 	if routed {
 		declareRules(frontendRules, h, true)
+		i.warnPathScopedSecurity()
 	} else if len(frontendRules) > 0 {
 		logger.Debugf("Ingress '%s/%s': no route was created, so its %d frontend rule(s) are not declared",
 			i.resource.Namespace, i.resource.Name, len(frontendRules))
@@ -361,6 +357,17 @@ func (i *Ingress) Update(k store.K8s, h haproxy.HAProxy, a annotations.Annotatio
 
 func (i Ingress) GetAddresses() []string {
 	return i.resource.Addresses
+}
+
+// StatusSnapshot returns an ingress holding its own copy of the resource, addresses
+// included. Only the fields UpdateStatus reads are copied; the rest stays shared and is
+// never touched there.
+func (i *Ingress) StatusSnapshot() *Ingress {
+	snapshot := *i
+	resource := *i.resource
+	resource.Addresses = slices.Clone(i.resource.Addresses)
+	snapshot.resource = &resource
+	return &snapshot
 }
 
 func (i *Ingress) SetAddresses(addresses []string) {

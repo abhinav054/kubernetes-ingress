@@ -50,9 +50,5 @@ const (
 	CR_FRONTEND     SyncType = "Frontend"
 	CR_TLS          SyncType = "TLS"
 	PUBLISH_SERVICE SyncType = "PUBLISH_SERVICE"
-	GATEWAYCLASS    SyncType = "GATEWAYCLASS"
-	GATEWAY         SyncType = "GATEWAY"
-	TCPROUTE        SyncType = "TCPROUTE"
-	REFERENCEGRANT  SyncType = "REFERENCEGRANT"
 	CUSTOM_RESOURCE SyncType = "CUSTOM_RESOURCE"
 )

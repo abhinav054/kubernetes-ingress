@@ -27,15 +27,8 @@ func (k *K8s) EventNamespace(ns *Namespace, data *Namespace) (updateRequired boo
 	updateRequired = false
 	switch data.Status {
 	case ADDED:
-		nsStore := k.GetNamespace(data.Name)
-		nsStore.Labels = utils.CopyMap(data.Labels)
+		k.GetNamespace(data.Name)
 		updateRequired = true
-	case MODIFIED:
-		nsStore := k.GetNamespace(data.Name)
-		updateRequired = !utils.EqualMap(nsStore.Labels, data.Labels)
-		if updateRequired {
-			nsStore.Labels = utils.CopyMap(data.Labels)
-		}
 	case DELETED:
 		_, ok := k.Namespaces[data.Name]
 		if ok {
@@ -76,6 +69,11 @@ func (k *K8s) EventIngress(ns *Namespace, data *Ingress, uid types.UID, resource
 			if len(updated) == 0 || (len(updated) == 1 && strings.HasSuffix(updated[0], "<nil pointer> != store.ServicePort")) {
 				updateRequired = false
 				data.Status = EMPTY
+			}
+			// Keep a pending create until a successful sync consumes it.
+			if oldIngress.Status == ADDED {
+				data.Status = ADDED
+				updateRequired = true
 			}
 			for _, update := range updated {
 				if strings.HasPrefix(update, "Class:") {
@@ -160,114 +158,103 @@ func (k *K8s) EventEndpoints(ns *Namespace, data *Endpoints, syncHAproxySrvs fun
 	}
 	logger.Tracef("Treating endpoints event %+v", *data)
 	ns.Endpoints[data.Service][data.SliceName] = data
+	// ExternalName servers are DNS targets, not pod endpoints. Keep orphan
+	// slices for a later type change, but do not apply them to DNS removals.
+	if service := ns.Services[data.Service]; service != nil && service.DNS != "" {
+		return false
+	}
 
 	endpoints := getEndpoints(ns.Endpoints[data.Service])
 	logger.Tracef("service %s : endpoints list %+v", data.Service, endpoints)
-	_, ok := ns.HAProxyRuntime[data.Service]
-	if !ok {
+	if ns.HAProxyRuntime[data.Service] == nil {
 		ns.HAProxyRuntime[data.Service] = make(map[string]*RuntimeBackend)
 	}
-	logger.Tracef("service %s : number of already existing backend(s) in this transaction for this endpoint: %d", data.Service, len(ns.HAProxyRuntime[data.Service]))
-	// Standalone
-	_, ok = ns.HAProxyRuntimeStandalone[data.Service]
-	if !ok {
-		ns.HAProxyRuntimeStandalone[data.Service] = make(map[string]map[string]*RuntimeBackend)
-	}
-	for key, value := range ns.HAProxyRuntime[data.Service] {
-		logger.Tracef("service %s : port name %s, backend %+v", data.Service, key, *value)
-	}
-	// Standalone
-	for portName, backendsNames := range ns.HAProxyRuntimeStandalone[data.Service] {
-		for backendName := range backendsNames {
-			logger.Tracef("service %s : port name %s, backend %+v", data.Service, portName, backendName)
+	ports := map[string]struct{}{}
+	for port := range endpoints {
+		ports[port] = struct{}{}
+		if ns.HAProxyRuntime[data.Service][port] == nil {
+			ns.HAProxyRuntime[data.Service][port] = &RuntimeBackend{}
 		}
 	}
-	if len(endpoints) == 0 {
-		for _, runtimeBackend := range ns.HAProxyRuntime[data.Service] {
-			runtimeBackend.Endpoints = RuntimeEndpoints{}
-			for _, haproxySrv := range runtimeBackend.HAProxySrvs {
-				haproxySrv.Address = ""
-				haproxySrv.Port = 1
-				haproxySrv.Modified = true
-			}
-		}
+	for port := range ns.HAProxyRuntime[data.Service] {
+		ports[port] = struct{}{}
 	}
-	for portName, portEndpoints := range endpoints {
-		// Make a copy of endpoints for potential standalone runtime backend
-		// as these endpoints are consumed/removed in the process
-		backendEndpoints := utils.CopyMap(portEndpoints)
-		newBackend := &RuntimeBackend{Endpoints: portEndpoints}
-		backend, ok := ns.HAProxyRuntime[data.Service][portName]
-		// Make a copy of haproxy server list for potential standalone runtime backend
-		// as this servere list is modified in the process
-		var backendHAProxySrvs map[string]*HAProxySrv
-		if ok {
-			backendHAProxySrvs = utils.CopyMapFunc(backend.HAProxySrvs, utils.CopyPointer)
-			newBackend.HAProxySrvs = backend.HAProxySrvs
-			newBackend.Name = backend.Name
-			logger.Warning(syncHAproxySrvs(newBackend))
+	for port := range ns.HAProxyRuntimeStandalone[data.Service] {
+		ports[port] = struct{}{}
+	}
+	for port := range ports {
+		if backend := ns.HAProxyRuntime[data.Service][port]; backend != nil {
+			reconcileRuntimeEndpoints(backend, endpoints[port], syncHAproxySrvs)
 		}
-		ns.HAProxyRuntime[data.Service][portName] = newBackend
-
-		// Reprocuce the same steps ar regular runtime backend for each standalone runtime backend
-		// referring to the same port and service
-		for standaloneBackendName, standaloneRuntimeBackend := range ns.HAProxyRuntimeStandalone[data.Service][portName] {
-			// Make own copy of regular runtime backend endpoints
-			standaloneNewBackend := &RuntimeBackend{Endpoints: utils.CopyMap(backendEndpoints)}
-			// Make own copy of regular runtime backend portEndpoint servers list
-			standaloneNewBackend.HAProxySrvs = utils.CopyMapFunc(backendHAProxySrvs, utils.CopyPointer)
-			standaloneNewBackend.Name = standaloneRuntimeBackend.Name
-			logger.Warning(syncHAproxySrvs(standaloneNewBackend))
-			ns.HAProxyRuntimeStandalone[data.Service][portName][standaloneBackendName] = standaloneNewBackend
+		for _, backend := range ns.HAProxyRuntimeStandalone[data.Service][port] {
+			reconcileRuntimeEndpoints(backend, endpoints[port], syncHAproxySrvs)
 		}
 	}
 	return true
 }
 
-func (k *K8s) EventService(ns *Namespace, data *Service) (updateRequired bool) {
-	updateRequired = false
+func (k *K8s) setService(ns *Namespace, data *Service) bool {
+	service, ok := ns.Services[data.Name]
 	switch data.Status {
-	case MODIFIED:
-		newService := data
-		oldService, ok := ns.Services[data.Name]
+	case MODIFIED, ADDED:
 		if !ok {
-			// It can happen (resync) that we receive an UPDATE on a item that is not yet registered
-			// We should treat it as a CREATE.
-			logger.Warningf("Service '%s' not registered with controller !", data.Name)
-			data.Status = ADDED
-			return k.EventService(ns, data)
-		}
-		if oldService.Equal(newService) {
-			return updateRequired
-		}
-		if oldService.Status == ADDED {
-			newService.Status = ADDED
-		}
-		ns.Services[data.Name] = newService
-		updateRequired = true
-	case ADDED:
-		if old, ok := ns.Services[data.Name]; ok {
-			if old.Status == DELETED {
-				ns.Services[data.Name].Status = ADDED
+			if data.Status == MODIFIED {
+				// It can happen (resync) that we receive an UPDATE on a item that is not yet registered
+				// Treat it as an ADD
+				logger.Warningf("Service '%s' not registered with controller !", data.Name)
+				data.Status = ADDED
 			}
-			if !old.Equal(data) {
-				data.Status = MODIFIED
-				return k.EventService(ns, data)
-			}
-			return updateRequired
+			ns.Services[data.Name] = data
+			return true
 		}
+		if service.Status == DELETED {
+			service.Status = ADDED
+		}
+		if service.Equal(data) {
+			return false
+		}
+		data.Status = MODIFIED
 		ns.Services[data.Name] = data
-		updateRequired = true
+		return true
 	case DELETED:
-		service, ok := ns.Services[data.Name]
-		if ok {
-			service.Status = DELETED
-			updateRequired = true
-		} else {
+		if !ok {
 			logger.Warningf("Service '%s' not registered with controller, cannot delete !", data.Name)
+			return false
 		}
+		service.Status = DELETED
+		return true
 	}
-	return updateRequired
+	return false
+}
+
+func (k *K8s) publishAddresses(ns, name string, status Status, addresses []string) bool {
+	if k.PublishService == nil || k.PublishService.Namespace != ns || k.PublishService.Name != name {
+		return false
+	}
+
+	if status == MODIFIED && utils.EqualSliceStringsWithoutOrder(k.PublishServiceAddresses, addresses) {
+		return false
+	}
+	k.PublishServiceAddresses = addresses
+	k.UpdateAllIngresses = true
+	return true
+}
+
+func (k *K8s) EventService(ns *Namespace, data *Service) (updateRequired bool) {
+	updated := k.setService(ns, data)
+	service, ok := ns.Services[data.Name]
+
+	if !ok {
+		return updated
+	}
+	var addresses []string
+	if data.Status != DELETED {
+		addresses = data.Addresses
+	}
+	service.Addresses = addresses
+
+	published := k.publishAddresses(ns.Name, data.Name, data.Status, addresses)
+	return updated || published
 }
 
 func (k *K8s) EventConfigMap(ns *Namespace, data *ConfigMap) (updateRequired bool) {
@@ -370,47 +357,4 @@ func (k *K8s) EventPod(podEvent PodEvent) (updateRequired bool) {
 	}
 
 	return true
-}
-
-func (k *K8s) EventPublishService(ns *Namespace, data *Service) (updateRequired bool) {
-	updateRequired = false
-	switch data.Status {
-	case MODIFIED:
-		newService := data
-		oldService, ok := ns.Services[data.Name]
-		if !ok {
-			// It can happen (resync) that we receive an UPDATE on a item that is not yet registered
-			// We should treat it as a CREATE.
-			logger.Warningf("Service '%s' not registered with controller !", data.Name)
-			data.Status = ADDED
-			return k.EventPublishService(ns, data)
-		}
-		if oldService.EqualWithAddresses(newService) {
-			return updateRequired
-		}
-		oldService.Addresses = newService.Addresses
-		k.PublishServiceAddresses = newService.Addresses
-		k.UpdateAllIngresses = true
-		updateRequired = true
-	case ADDED:
-		if service, ok := ns.Services[data.Name]; ok {
-			k.PublishServiceAddresses = data.Addresses
-			service.Addresses = data.Addresses
-			k.UpdateAllIngresses = true
-			updateRequired = true
-			return updateRequired
-		}
-		logger.Errorf("Publish service '%s/%s' not found", data.Namespace, data.Name)
-	case DELETED:
-		service, ok := ns.Services[data.Name]
-		if ok {
-			k.PublishServiceAddresses = nil
-			service.Addresses = nil
-			k.UpdateAllIngresses = true
-			updateRequired = true
-		} else {
-			logger.Warningf("Publish service '%s/%s' not registered with controller, cannot delete !", data.Namespace, data.Name)
-		}
-	}
-	return updateRequired
 }

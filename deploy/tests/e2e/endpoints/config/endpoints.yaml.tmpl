@@ -34,6 +34,11 @@ kind: Service
 apiVersion: v1
 metadata:
   name: http-echo
+  annotations:
+    # HAProxy 3.3 and later default to "random" balancing; the suite expects
+    # an even distribution over every pod, so bind a backend crd asking for
+    # round-robin.
+    cr-backend: be-roundrobin
 spec:
   ipFamilyPolicy: RequireDualStack
   ports:
@@ -55,8 +60,6 @@ metadata:
   annotations:
     {{- if .NotReady}}
     check: "false"
-    backend-config-snippet: |
-      http-request return status 503 if !{ nbsrv() eq 2 }
     {{- end}}
 spec:
   ingressClassName: haproxy

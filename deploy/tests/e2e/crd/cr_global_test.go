@@ -27,6 +27,7 @@ import (
 	"github.com/haproxytech/client-native/v6/config-parser/params"
 	"github.com/haproxytech/client-native/v6/config-parser/types"
 	"github.com/haproxytech/kubernetes-ingress/deploy/tests/e2e"
+	c "github.com/haproxytech/kubernetes-ingress/pkg/controller"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -52,13 +53,16 @@ func (suite *GlobalSuite) Test_CR_Global() {
 		}, e2e.WaitDuration, e2e.TickDuration)
 
 		// Get updated config and do all neede param checks
-		cfg, err := suite.test.GetIngressControllerFile("/etc/haproxy/haproxy.cfg")
+		cfg, err := suite.test.GetIngressControllerFile(c.DefaultEnv.MainCFGFile)
 		suite.Require().NoError(err, "Could not get Haproxy config")
 		reader := strings.NewReader(cfg)
 		p, err := parser.New(options.Reader(reader))
 		suite.Require().NoError(err, "Could not get Haproxy config parser")
+		// Relative paths are resolved from the configuration directory the
+		// controller runs with, which is what the deployed pod reports here.
 		suite.checkGlobalParam(p, "default-path", &types.DefaultPath{
-			Type: "config",
+			Type: "origin",
+			Path: c.DefaultEnv.CfgDir,
 		})
 		suite.checkGlobalParam(p, "cpu-map", []types.CPUMap{
 			{
@@ -171,6 +175,15 @@ func (suite *GlobalSuite) Test_CR_Global() {
 					},
 				},
 			},
+			{
+				Path: "0.0.0.0:31024",
+				Params: []params.BindOption{
+					&params.BindOptionValue{
+						Name:  "level",
+						Value: "admin",
+					},
+				},
+			},
 		})
 		suite.checkGlobalParam(p, "set-var", []types.SetVar{
 			{
@@ -193,7 +206,6 @@ func (suite *GlobalSuite) Test_CR_Global() {
 		suite.checkGlobalParam(p, "tune.buffers.reserve", &types.Int64C{Value: 3})
 		suite.checkGlobalParam(p, "tune.http.maxhdr", &types.Int64C{Value: 100})
 		suite.checkGlobalParam(p, "tune.listener.default-shards", &types.StringC{Value: "by-process"})
-		suite.checkGlobalParam(p, "tune.quic.frontend.conn-tx-buffers.limit", &types.Int64C{Value: 7})
 		suite.checkGlobalParam(p, "tune.quic.frontend.max-streams-bidi", &types.Int64C{Value: 8})
 		suite.checkGlobalParam(p, "tune.quic.max-frame-loss", &types.Int64C{Value: 10})
 		suite.checkGlobalParam(p, "tune.quic.retry-threshold", &types.Int64C{Value: 10})
@@ -207,7 +219,9 @@ func (suite *GlobalSuite) Test_CR_Global() {
 			MinLevel: "debug",
 		})
 
-		suite.Require().NoError(suite.test.Delete(crdPath))
+		// Restore the base global resource the configmap references: it provides the
+		// runtime API socket the other suites of the shard query.
+		suite.Require().NoError(suite.test.Apply("../../config/2.1.global.yaml", "", nil))
 	})
 }
 

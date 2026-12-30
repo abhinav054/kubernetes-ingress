@@ -1,12 +1,15 @@
 package ingress
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/haproxytech/kubernetes-ingress/pkg/annotations/common"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy/rules"
 	"github.com/haproxytech/kubernetes-ingress/pkg/store"
+	"github.com/haproxytech/kubernetes-ingress/pkg/utils"
 )
 
 type ReqAuth struct {
@@ -33,6 +36,11 @@ func (a ReqAuthAnn) GetName() string {
 }
 
 func (a ReqAuthAnn) Process(k store.K8s, annotations ...map[string]string) (err error) {
+	if common.IsSet(a.name, annotations...) {
+		utils.Once("deprecation-"+a.name, func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version", a.name)
+		})
+	}
 	input := common.GetValue(a.GetName(), annotations...)
 	if input == "" {
 		return err
@@ -45,7 +53,8 @@ func (a ReqAuthAnn) Process(k store.K8s, annotations ...map[string]string) (err 
 		}
 		authGroup := "Global"
 		if a.parent.ingress != nil {
-			authGroup = fmt.Sprintf("%s-%s", a.parent.ingress.Namespace, a.parent.ingress.Name)
+			// "_" cannot appear in a namespace or Ingress name, so the userlist name is unique.
+			authGroup = a.parent.ingress.Namespace + "_" + a.parent.ingress.Name
 		}
 		a.parent.authRule = &rules.ReqBasicAuth{
 			AuthGroup: authGroup,
@@ -55,6 +64,9 @@ func (a ReqAuthAnn) Process(k store.K8s, annotations ...map[string]string) (err 
 	case "auth-realm":
 		if a.parent.authRule == nil {
 			return err
+		}
+		if common.HasControlChar(input) || strings.ContainsAny(input, `"'\{}$`) {
+			return errors.New("incorrect auth-realm value")
 		}
 		a.parent.authRule.AuthRealm = strings.ReplaceAll(input, " ", "-")
 	case "auth-secret":
@@ -68,6 +80,10 @@ func (a ReqAuthAnn) Process(k store.K8s, annotations ...map[string]string) (err 
 			return err
 		}
 		if ns == "" {
+			if a.parent.ingress == nil {
+				err = fmt.Errorf("auth-secret '%s' has no namespace outside an ingress", name)
+				return err
+			}
 			ns = a.parent.ingress.Namespace
 		}
 		secret, _ = k.GetSecret(ns, name)
@@ -76,18 +92,48 @@ func (a ReqAuthAnn) Process(k store.K8s, annotations ...map[string]string) (err 
 		}
 		a.parent.authRule.Credentials = make(map[string][]byte)
 		for u, pwd := range secret.Data {
-			// If the pwd length is 0, we do not create the user in the userlist
+			pwd = bytes.TrimSpace(pwd)
+			// If the pwd is empty or has spaces, we do not create the user in the userlist
 			// This is not a valid setting
-			if len(pwd) > 0 {
-				if pwd[len(pwd)-1] == '\n' {
-					// logger.Warningf("Ingress %s/%s: basic-auth: password for user %s ends with '\\n'. Ignoring last character.", ingress.Namespace, ingress.Name, u)
-					pwd = pwd[:len(pwd)-1]
+			if errCred := credentialError(u, pwd); errCred != nil {
+				msg := fmt.Sprintf("Secret '%s/%s': auth-secret: ignoring user '%s': %s", ns, name, u, errCred)
+				if a.parent.ingress != nil {
+					msg = fmt.Sprintf(
+						"Ingress %s/%s: %s",
+						a.parent.ingress.Namespace, a.parent.ingress.Name, msg,
+					)
 				}
-				a.parent.authRule.Credentials[u] = pwd
+				logger.Warning(msg)
+				continue
 			}
+			a.parent.authRule.Credentials[u] = pwd
 		}
 	default:
 		err = fmt.Errorf("unknown auth-type annotation '%s'", a.name)
 	}
 	return err
+}
+
+// badCredentialChar rejects separators the unescaped userlist line would interpret.
+func badCredentialChar(s string) (rune, bool) {
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f || r == '#' || r == '"' || r == '\'' || r == '\\' {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// credentialError names the field whose value would break the userlist line.
+func credentialError(name string, pwd []byte) error {
+	if len(pwd) == 0 {
+		return errors.New("empty password")
+	}
+	if r, bad := badCredentialChar(name); bad {
+		return fmt.Errorf("invalid character %q in user name", r)
+	}
+	if r, bad := badCredentialChar(string(pwd)); bad {
+		return fmt.Errorf("invalid character %q in password", r)
+	}
+	return passwordHashError(string(pwd))
 }

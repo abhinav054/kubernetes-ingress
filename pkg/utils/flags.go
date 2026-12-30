@@ -26,6 +26,14 @@ func (n *NamespaceValue) UnmarshalFlag(value string) error {
 	return nil
 }
 
+func ParseNamespaceValue(value string) *NamespaceValue {
+	nsVal := &NamespaceValue{}
+	if err := nsVal.UnmarshalFlag(value); err != nil {
+		return nil
+	}
+	return nsVal
+}
+
 // MarshalFlag Marshals flag
 func (n NamespaceValue) MarshalFlag() (string, error) {
 	return fmt.Sprintf("%s/%s", n.Namespace, n.Name), nil
@@ -75,7 +83,6 @@ type OSArgs struct {
 	DefaultCertificate                NamespaceValue `long:"default-ssl-certificate" default:"" description:"secret name of the certificate"`
 	ConfigMap                         NamespaceValue `long:"configmap" description:"configmap designated for HAProxy" default:""`
 	IPV6BindAddr                      string         `long:"ipv6-bind-address" default:"::" description:"IPv6 address the Ingress Controller listens on (if enabled)"`
-	GatewayControllerName             string         `long:"gateway-controller-name" description:"sets the controller name of gatewayclass managed by the controller"`
 	IPV4BindAddr                      string         `long:"ipv4-bind-address" default:"0.0.0.0" description:"IPv4 address the Ingress Controller listens on (if enabled)"`
 	RuntimeDir                        string         `long:"runtime-dir" description:"path to HAProxy runtime directory. NOTE: works only in External mode"`
 	IngressClass                      string         `long:"ingress.class" default:"" description:"ingress.class to monitor in multiple controllers environment"`
@@ -86,7 +93,6 @@ type OSArgs struct {
 	HTTPBindThread                    string         `long:"http-bind-thread" description:"default http service bind thread params eg: 1-1" default:""`
 	HTTPSBindThread                   string         `long:"https-bind-thread" description:"default https service bind thread params eg: 1-1" default:""`
 	HealthzBindThread                 string         `long:"healthz-bind-thread" description:"default healthz service bind thread params eg: 1-1" default:""`
-	DisableConfigSnippets             string         `long:"disable-config-snippets" description:"Allow to disable config snippets. List of comma separated values (possible values: all/global/backend/frontend)"`
 	Version                           []bool         `short:"v" long:"version" description:"version"`
 	NamespaceWhitelist                []string       `long:"namespace-whitelist" description:"whitelisted namespaces"`
 	NamespaceBlacklist                []string       `long:"namespace-blacklist" description:"blacklisted namespaces"`
@@ -122,7 +128,7 @@ type OSArgs struct {
 	JobCheckCRD                       bool           `long:"job-check-crd" description:"does not execute IC, but adds/updates CRDs"`
 	Experimental                      Experimental   `long:"experimental" description:"comma separated list of experimental features to activate"`
 	DisableQuic                       bool           `long:"disable-quic" description:"disable quic protocol in http frontend bindings"`
-	DisableDelayedWritingOnlyIfReload bool           `long:"disable-writing-only-if-reload" description:"disable the delayed writing of files to disk only in case of haproxy reload (=write files to disk even if no reload)"`
+	DisableDelayedWritingOnlyIfReload bool           `long:"disable-writing-only-if-reload" description:"DEPRECATED: no effect, files are always written to disk"`
 	CRDInputFile                      string         `long:"input-file" description:"The file path of a CRD manifest to convert"`
 	CRDOutputFile                     string         `long:"output-file" description:"The file path of the converted (to the most recent version) CRD manifest"`
 	DisableIngressStatusUpdate        bool           `long:"disable-ingress-status-update" description:"If true, disables updating the status field of Ingress resources"`

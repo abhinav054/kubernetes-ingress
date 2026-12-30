@@ -47,7 +47,6 @@ func (handler TLS) Update(k store.K8s, h haproxy.HAProxy, _ annotations.Annotati
 	}
 	sort.Strings(namespaces)
 
-	secretManager := secret.NewManager(k, h)
 	errs := utils.Errors{}
 	for _, namespace := range namespaces {
 		ns := k.Namespaces[namespace]
@@ -65,7 +64,7 @@ func (handler TLS) Update(k store.K8s, h haproxy.HAProxy, _ annotations.Annotati
 			}
 			logger.Infof("TLS CR '%s/%s': reconciling secret '%s/%s' on frontend '%s'",
 				namespace, name, namespace, tls.SecretName, tls.Frontend)
-			certPath, certErr := secretManager.StorePath(secret.Secret{
+			certPath, certErr := secret.Add(k, h.Certificates, secret.Secret{
 				Name:       types.NamespacedName{Namespace: namespace, Name: tls.SecretName},
 				OwnerType:  secret.OWNERTYPE_TLS_CR,
 				OwnerName:  name,

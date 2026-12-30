@@ -60,6 +60,7 @@ type tcpcontext struct {
 	k         store.K8s
 	namespace string
 	h         haproxy.HAProxy
+	ref       store.CRRef // the TCP custom resource being reconciled
 }
 
 // var syncIngressClassLog sync.Once
@@ -117,10 +118,19 @@ func (handler TCPCustomResource) Update(k store.K8s, h haproxy.HAProxy, a annota
 			if tcpCR.Status == store.DELETED {
 				continue
 			}
+			ref := store.CRRef{Kind: store.CRKindTCP, Namespace: ns.Name, Name: tcpCR.Name}
+			if k.CRDisabled(ref) {
+				logger.Warningf("%s rejected by HAProxy, its frontends are not configured", ref)
+				for _, atcp := range tcpCR.Items {
+					k.FrontendRC.RemoveOwner(atcp.Owner())
+				}
+				continue
+			}
 			ctx := tcpcontext{
 				k:         k,
 				h:         h,
 				namespace: ns.Name,
+				ref:       ref,
 			}
 			backendStatuses := make([]v3.TCPBackendStatus, 0)
 			var reconcileErrors utils.Errors
@@ -196,6 +206,7 @@ func (handler TCPCustomResource) reconcileFrontend(ctx tcpcontext, owner rc.Owne
 		return "", errAdd
 	}
 	ctx.k.FrontendRC.AddOwner(rc.HaproxyCfgResourceName(cfgFrontendName), owner)
+	ctx.k.SectionsFromCR[annotations.Section{Kind: annotations.SectionFrontend, Name: cfgFrontendName}.Key()] = ctx.ref
 
 	if errBinds := handler.reconcileBinds(ctx, frontend, tcp.Frontend.Binds, owner); errBinds != nil {
 		return "", errBinds
@@ -259,9 +270,22 @@ func applyFrontendOverride(namespace string, fe *models.Frontend) {
 	fe.Name = cfgFrontendName(namespace, *fe)
 	// LogFormat
 	format := strings.TrimSpace(fe.LogFormat)
-	if format != "" {
-		fe.LogFormat = "'" + strings.TrimSpace(fe.LogFormat) + "'"
+	if !validLogFormat(format) {
+		logger.Errorf("TCP custom resource frontend %s: log format holds a quote or a control character, ignoring it", fe.Name)
+		format = ""
 	}
+	fe.LogFormat = format
+	if format != "" {
+		fe.LogFormat = "'" + format + "'"
+	}
+}
+
+// validLogFormat reports whether format stays one single-quoted word.
+// A quote would end the word early, and a line break would start a new line.
+func validLogFormat(format string) bool {
+	return !strings.ContainsFunc(format, func(r rune) bool {
+		return r == '\'' || (r < 0x20 && r != '\t') || r == 0x7f
+	})
 }
 
 func (handler TCPCustomResource) applyBindOverride(ctx tcpcontext, bind *models.Bind, owner rc.Owner) {
@@ -271,7 +295,6 @@ func (handler TCPCustomResource) applyBindOverride(ctx tcpcontext, bind *models.
 			return
 		}
 		// Does a secret with bind.SSlCertificate exists ?
-		secretManager := secret.NewManager(ctx.k, ctx.h)
 		certName := bind.SslCertificate
 		// It might contain: a secret name (same namespace as the TCP CR) or a folder or a file.
 		// If the a secret with the bind.SSlCertificate name is found in the same namespace as the TCP CR:
@@ -284,8 +307,15 @@ func (handler TCPCustomResource) applyBindOverride(ctx tcpcontext, bind *models.
 				OwnerType:  secret.OWNERTYPE_TCP_CR,
 				OwnerName:  string(owner.Key()),
 			}
-			secretManager.Store(sec)
-			bind.SslCertificate = ctx.h.Certs.TCPCRDir + fmt.Sprintf("/%s_%s", ctx.namespace, certName) + ".pem"
+			certPath, err := secret.Add(ctx.k, ctx.h.Certificates, sec)
+			if err != nil {
+				// Do not point the bind at the internal path of a certificate that was not
+				// written: HAProxy refuses the whole configuration when the file is missing.
+				// The value stays as the resource declared it, so the failure names it.
+				logger.Errorf("TCP custom resource %s: %s", owner.Key(), err)
+				return
+			}
+			bind.SslCertificate = certPath
 		}
 		// If not a secret name
 		// We take what ever is in bind.SslCertificate and use it (it it's a file, it has to be the complete path to the file)

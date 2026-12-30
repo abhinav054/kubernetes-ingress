@@ -50,13 +50,15 @@ func (c *HAProxyController) initHandlers() {
 			AddrIPv6: c.osArgs.IPV6BindAddr,
 		},
 		&handler.PatternFiles{},
-		annotations.ConfigSnippetHandler{},
+		annotations.CustomAnnotationsHandler{},
 		c.updateStatusManager,
 		handler.NewTCPCustomResource(c.osArgs.IngressClass, c.osArgs.EmptyIngressClass, c.crClientV3, c.clientSet),
 	}
 
+	// Refresh materializes route-map rules before Frontend serializes them.
+	// TLS runs last so its bind/certificate changes survive that serialization.
 	defer func() {
-		c.updateHandlers = append(c.updateHandlers, &handler.Frontend{}, handler.TLS{}, handler.Refresh{})
+		c.updateHandlers = append(c.updateHandlers, handler.Refresh{}, &handler.Frontend{}, handler.TLS{})
 	}()
 
 	if c.osArgs.PrometheusEnabled {

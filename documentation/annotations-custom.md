@@ -10,9 +10,9 @@ HAProxy has extensive number of powerful options to tweak load balancing: [docs.
 
 They are pretty similar, both have validation and can potentially add almost everything HAProxy can offer. Main difference with CRDs is, that CRDs do not have granularity like we can have with custom defined annotations.
 
-## What is the main difference compared to config snippets
+## What is the main difference compared to custom resources
 
-In short reliability, validation and security. While snippets allow really high customization, experience over time has shown that a lot of times they also bring a lot of confusion, typos and potential to do misconfiguration.
+In short granularity. Both have validation and can add almost everything HAProxy can offer, but an annotation can target one service or ingress while a custom resource is bound at the backend or frontend level.
 
 ## What is the difference compared to regular annotations ?
 
@@ -29,6 +29,10 @@ The most important difference is security part of it. With custom annotations th
 ### Validation
 
 Custom annotations have validation. [Common Expression language](https://github.com/google/cel-spec) is used to write rules. Rules can be simple or strict. The more strict rule is there is less chance of accidental mistake.
+
+Custom annotation string values cannot contain `#` or control characters.
+This restriction also applies recursively to JSON object keys and string values, including strings inside arrays.
+JSON formatting and administrator-defined templates can span multiple lines.
 
 ### Speed of delivery
 
@@ -128,7 +132,7 @@ backend default_svc_http-echo_http
   ...
 ```
 
-we can see that a config snippet was added, but compared to regular snippet, our annotation has full validation that we defined (and also it is limiting what we can put)
+we can see that the annotation was rendered, and unlike raw free-form configuration it carries the full validation we defined (which also limits what we can put)
 
 what happens if we try to add value that is not accepted ?
 
@@ -168,6 +172,8 @@ backend.example.com/maxconn: "1000"
 ```
 
 ⚠ `duration`, `int`, `uint`, `bool` and `float` values needs to be defined as strings in annotation value. This is limitation of k8s for annotation values. If using type `json` normal number and boolean values can be used.
+
+`duration` accepts the same forms as the built-in annotations: `ms`, `s`, `m`, `h`, `d`, or a bare value read as milliseconds. `bool` also accepts `on`/`off` and `enabled`/`disabled`.
 
 **invalid**
 ```yaml
@@ -319,6 +325,15 @@ config
   timeout tarpit 5s
 ```
 
+### Absent, empty and false values
+
+- an annotation that is not set renders nothing for that rule;
+- setting an annotation to an empty value removes the lines it rendered before, so a value can be cleared for a service, an ingress or the configmap;
+- a rule whose template renders nothing (for example when a value means "disabled") is treated like an empty value: nothing is added, and lines rendered before are removed;
+- a value defined at several levels resolves to the first level that defines it, even when it is empty. An empty value on a service therefore hides the value set on its ingress or on the configmap.
+
+Defaults are deployment data: the value that should apply everywhere goes in the configmap annotations.
+
 ### All Options
 
 ```yaml
@@ -336,6 +351,11 @@ config
       type: duration # expected data type for conversion (duration;int;uint;bool;string;float;json;)
       rule: "value > duration('42s') && value <= duration('42m')" # CEL expression
 ```
+
+A namespace-restricted rule matches a backend using the Ingress namespace.
+If no Ingress exists, it uses the Service namespace.
+If neither namespace is available, the rule does not match.
+Frontend annotations have no namespace context, so namespace-restricted rules do not match them.
 
 ## How do I create frontend annotations ?
 

@@ -34,7 +34,6 @@ type K8s struct {
 	NamespacesAccess  NamespacesWatch
 	Namespaces        map[string]*Namespace
 	IngressClasses    map[string]*IngressClass
-	SecretsProcessed  map[string]struct{}
 	BackendsProcessed map[string]BackendOwner // backend name -> ingress which built it
 	// RoutesProcessedByMapFile records, per map file, which ingress declared each of its keys
 	// during the current reconciliation. Reset at every reconciliation, like BackendsProcessed.
@@ -60,15 +59,20 @@ type K8s struct {
 	//
 	// Nesting per map file rather than joining the two into one string is what avoids reserving
 	// a separator that cannot appear in a host or a path.
-	RoutesProcessedByMapFile     map[string]map[string]RouteOwner
-	GatewayClasses               map[string]*GatewayClass
-	HaProxyPods                  map[string]struct{}
-	BackendsWithNoConfigSnippets map[string]struct{}
-	FrontendRC                   *rc.ResourceCounter
-	GatewayControllerName        string
-	PublishServiceAddresses      []string
-	UpdateAllIngresses           bool
-	IngressesByService           map[string]*utils.OrderedSet[string, *Ingress] // service fqn -> ingress name -> ingress
+	RoutesProcessedByMapFile map[string]map[string]RouteOwner
+	HaProxyPods              map[string]struct{}
+	FrontendRC               *rc.ResourceCounter
+	PublishService           *utils.NamespaceValue
+	PublishServiceAddresses  []string
+	UpdateAllIngresses       bool
+	IngressesByService       map[string]*utils.OrderedSet[string, *Ingress] // service fqn -> ingress name -> ingress
+
+	// CRStates tracks every custom resource the controller renders sections from.
+	CRStates map[CRRef]*CRState
+	// SectionsFromCR records, per rendered section, the custom resource it was built
+	// from during the current reconciliation. Keyed by annotations.Section.Key().
+	// Reset at every reconciliation, like BackendsProcessed.
+	SectionsFromCR map[string]CRRef
 }
 
 type NamespacesWatch struct {
@@ -83,6 +87,7 @@ var logger = utils.GetLogger()
 func NewK8sStore(args utils.OSArgs) K8s {
 	store := K8s{
 		Namespaces:     make(map[string]*Namespace),
+		PublishService: utils.ParseNamespaceValue(args.PublishService),
 		IngressClasses: make(map[string]*IngressClass),
 		NamespacesAccess: NamespacesWatch{
 			Whitelist: map[string]struct{}{},
@@ -106,14 +111,14 @@ func NewK8sStore(args utils.OSArgs) K8s {
 				Name:      args.ConfigMapPatternFiles.Name,
 			},
 		},
-		SecretsProcessed:             map[string]struct{}{},
-		BackendsProcessed:            map[string]BackendOwner{},
-		RoutesProcessedByMapFile:     map[string]map[string]RouteOwner{},
-		GatewayClasses:               map[string]*GatewayClass{},
-		BackendsWithNoConfigSnippets: map[string]struct{}{},
-		HaProxyPods:                  map[string]struct{}{},
-		FrontendRC:                   rc.NewResourceCounter(),
-		IngressesByService:           map[string]*utils.OrderedSet[string, *Ingress]{},
+		BackendsProcessed:        map[string]BackendOwner{},
+		RoutesProcessedByMapFile: map[string]map[string]RouteOwner{},
+
+		CRStates:           map[CRRef]*CRState{},
+		SectionsFromCR:     map[string]CRRef{},
+		HaProxyPods:        map[string]struct{}{},
+		FrontendRC:         rc.NewResourceCounter(),
+		IngressesByService: map[string]*utils.OrderedSet[string, *Ingress]{},
 	}
 	for _, namespace := range args.NamespaceWhitelist {
 		store.NamespacesAccess.Whitelist[namespace] = struct{}{}
@@ -138,26 +143,21 @@ func (k *K8s) Clean() {
 				data.Status = EMPTY
 			}
 		}
-		for _, serviceEndpointSlices := range namespace.Endpoints {
-			for _, slice := range serviceEndpointSlices {
-				switch slice.Status {
-				case DELETED:
-					delete(namespace.Endpoints[slice.Service], slice.SliceName)
-					if len(namespace.Endpoints[slice.Service]) == 0 {
-						delete(namespace.Endpoints, slice.Service)
-						delete(namespace.HAProxyRuntime, slice.Service)
-						delete(namespace.HAProxyRuntimeStandalone, slice.Service)
-					}
-				default:
+		for service, slices := range namespace.Endpoints {
+			for name, slice := range slices {
+				if slice.Status == DELETED {
+					delete(slices, name)
+				} else {
 					slice.Status = EMPTY
-					for _, backend := range namespace.HAProxyRuntime[slice.Service] {
-						for _, srv := range backend.HAProxySrvs {
-							srv.Modified = false
-						}
-					}
 				}
 			}
+			if len(slices) == 0 {
+				delete(namespace.Endpoints, service)
+			}
 		}
+		// A missing slice does not mean the process finished draining. Consume
+		// confirmed tombstones only after commit; retain unresolved runtime owners.
+		cleanRuntimeOwners(namespace)
 		for _, data := range namespace.Secret {
 			switch data.Status {
 			case DELETED:
@@ -187,7 +187,6 @@ func (k *K8s) Clean() {
 			cm.Status = EMPTY
 		}
 	}
-	k.SecretsProcessed = map[string]struct{}{}
 	// Same nature as the Status fields above: a publish service event raises it to ask for
 	// every ingress to be published again, and the sync which did it has consumed it. It
 	// cannot be reset by the status manager, which receives the store by value.
@@ -220,11 +219,7 @@ func (k K8s) GetNamespace(name string) *Namespace {
 			Frontends: make(map[string]*v3.FrontendSpec),
 			TLS:       make(map[string]*v3.TLSSpec),
 		},
-		Gateways:        make(map[string]*Gateway),
-		TCPRoutes:       make(map[string]*TCPRoute),
-		ReferenceGrants: make(map[string]*ReferenceGrant),
-		Labels:          make(map[string]string),
-		Status:          ADDED,
+		Status: ADDED,
 	}
 	k.Namespaces[name] = newNamespace
 	return newNamespace

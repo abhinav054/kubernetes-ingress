@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    haproxy.org/client-native: v6.4.2
+    haproxy.org/client-native: v6.4.8
     haproxy.org/crd-version: 1.1.0
   name: globals.ingress.v3.haproxy.org
 spec:
@@ -172,6 +172,17 @@ spec:
                     maximum: 4294967295
                     minimum: 0
                     type: integer
+                  counters:
+                    description: |-
+                      counters
+                      Enum: ["enabled","disabled"]
+                    enum:
+                    - enabled
+                    - disabled
+                    type: string
+                  quick_exit:
+                    description: quick exit
+                    type: boolean
                   quiet:
                     description: quiet
                     type: boolean
@@ -501,6 +512,22 @@ spec:
               insecure_setuid_wanted:
                 description: insecure setuid wanted
                 type: boolean
+              jwt_options:
+                description: jwt options
+                properties:
+                  allow_none_alg:
+                    description: Allow unsigned JWTs using the none algorithm in the
+                      jwt_verify converter.
+                    type: boolean
+                  decrypt_alg_list:
+                    description: Colon-separated list of allowed JWT decryption algorithms;
+                      supports ALL and exclusions prefixed with !.
+                    type: string
+                  decrypt_enc_list:
+                    description: Colon-separated list of allowed JWT encryption algorithms;
+                      supports ALL and exclusions prefixed with !.
+                    type: string
+                type: object
               limited_quic:
                 description: limited quic
                 type: boolean
@@ -531,6 +558,12 @@ spec:
                 required:
                 - enabled
                 type: object
+              log_tag:
+                description: |-
+                  log tag
+                  Pattern: ^[^\s]+$
+                pattern: ^[^\s]+$
+                type: string
               log_target_list:
                 description: log target list
                 items:
@@ -827,6 +860,10 @@ spec:
                       by the zlib
                     format: int64
                     type: integer
+                  no_memory_trimming:
+                    description: Disables memory trimming (malloc_trim) on memory
+                      shortage or reload
+                    type: boolean
                   noepoll:
                     description: Disable the use of the "epoll" event polling system
                       on Linux
@@ -968,7 +1005,8 @@ spec:
                       description: crt ignore err
                       type: string
                     crt_list:
-                      description: crt list
+                      description: All of the certificate list files delimited by
+                        ':' as mentioned as a crt-list on the bind line.
                       type: string
                     curves:
                       description: curves
@@ -1491,6 +1529,14 @@ spec:
                   issuers_chain_path:
                     description: issuers chain path
                     type: string
+                  key_base:
+                    description: key base
+                    type: string
+                  load_extra_del_ext:
+                    description: Remove the certificate file extension before appending
+                      the extra file extension (foobar.crt loads foobar.key instead
+                      of foobar.crt.key)
+                    type: boolean
                   load_extra_files:
                     description: load extra files
                     type: string
@@ -1943,10 +1989,11 @@ spec:
                   idle_pool_shared:
                     description: |-
                       idle pool shared
-                      Enum: ["enabled","disabled"]
+                      Enum: ["enabled","disabled","full"]
                     enum:
                     - enabled
                     - disabled
+                    - full
                     type: string
                   idletimer:
                     description: |-
@@ -2071,6 +2118,13 @@ spec:
                     description: stick counters
                     format: int64
                     type: integer
+                  streams_elasticity:
+                    description: |-
+                      Target ratio of streams per frontend connection relative to the maximum number of concurrent connections
+                      Minimum: 0
+                    format: int64
+                    minimum: 0
+                    type: integer
                   takeover_other_tg_connections:
                     description: |-
                       takeover other tg connections
@@ -2084,10 +2138,6 @@ spec:
               tune_quic_options:
                 description: tune quic options
                 properties:
-                  frontend_conn_tx_buffers_limit:
-                    description: frontend conn tx buffers limit
-                    format: int64
-                    type: integer
                   frontend_max_idle_timeout:
                     description: |-
                       frontend max idle timeout
@@ -2172,6 +2222,15 @@ spec:
                   force_private_cache:
                     description: force private cache
                     type: boolean
+                  hard_maxrecord:
+                    description: |-
+                      hard maxrecord
+                      Maximum: 2.147483647e+09
+                      Minimum: 0
+                    format: int64
+                    maximum: 2147483647
+                    minimum: 0
+                    type: integer
                   keylog:
                     description: |-
                       keylog

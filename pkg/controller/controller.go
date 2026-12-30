@@ -18,8 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-test/deep"
 
@@ -29,7 +31,6 @@ import (
 	crclientsetv3 "github.com/haproxytech/kubernetes-ingress/crs/generated/api/ingress/v3/clientset/versioned"
 	"github.com/haproxytech/kubernetes-ingress/pkg/annotations"
 	"github.com/haproxytech/kubernetes-ingress/pkg/fs"
-	gateway "github.com/haproxytech/kubernetes-ingress/pkg/gateways"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy/instance"
 	"github.com/haproxytech/kubernetes-ingress/pkg/haproxy/maps"
@@ -38,7 +39,6 @@ import (
 	k8ssync "github.com/haproxytech/kubernetes-ingress/pkg/k8s/sync"
 	"github.com/haproxytech/kubernetes-ingress/pkg/metrics"
 	"github.com/haproxytech/kubernetes-ingress/pkg/route"
-	rutracker "github.com/haproxytech/kubernetes-ingress/pkg/runtime-update-tracker"
 	"github.com/haproxytech/kubernetes-ingress/pkg/status"
 	"github.com/haproxytech/kubernetes-ingress/pkg/store"
 	"github.com/haproxytech/kubernetes-ingress/pkg/utils"
@@ -51,7 +51,6 @@ var logger = utils.GetLogger()
 type HAProxyController struct {
 	store                    store.K8s
 	prometheusMetricsManager metrics.PrometheusMetricsManager
-	gatewayManager           gateway.GatewayManager
 	annotations              annotations.Annotations
 	updateStatusManager      status.UpdateStatusManager
 	clientSet                *kubernetes.Clientset
@@ -74,6 +73,11 @@ type HAProxyController struct {
 	// deterministically selected to provide the frontends' default backend.
 	// Reset before each processIngress() run and consumed by setIngressDefaultBackend().
 	defaultBackend *store.Ingress
+	// A failed sync needs a full retry even without pending server deletions.
+	syncFailed bool
+	// Only consecutive failures on quiet COMMANDs count towards backoff.
+	syncFailures int
+	syncRetryDue time.Time
 }
 
 // Wrapping a Native-Client transaction and commit it.
@@ -127,20 +131,29 @@ func (c *HAProxyController) Stop() {
 
 // updateHAProxy is the control loop syncing HAProxy configuration
 func (c *HAProxyController) updateHAProxy() {
+	for c.syncConfiguration() {
+		logger.Debug("disabling some custom resources because of errors")
+	}
+	c.publishRejectedCRs()
+}
+
+// syncConfiguration requests an immediate retry only when it disabled a rejected
+// resource. Dispose the current transaction before the next attempt starts.
+func (c *HAProxyController) syncConfiguration() (retry bool) {
 	var err error
 	logger.Trace("HAProxy config sync started")
 	c.prometheusMetricsManager.UnsetUnableSyncGauge()
 
+	// Requests made before this sync, like an auxiliary file change, are not made again.
+	reloadPending := instance.NeedReload()
 	err = c.haproxy.APIStartTransaction()
 	if err != nil {
+		c.prometheusMetricsManager.SetUnableSyncGauge()
 		logger.Error(err)
-		return
+		c.syncFailed = true
+		return false
 	}
-	defer func() {
-		c.haproxy.APIDisposeTransaction()
-		instance.Reset()
-		rutracker.GetRuntimeUpdateTracker().Reset()
-	}()
+	defer c.haproxy.APIDisposeTransaction()
 	// First log here that will contain the "transactionID" field (added in APIStartTransaction)
 	// All subsequent log line will contain the "transactionID" field.
 	logger.Trace("HAProxy config sync transaction started")
@@ -150,16 +163,6 @@ func (c *HAProxyController) updateHAProxy() {
 	if len(route.CustomRoutes) != 0 {
 		logger.Error(route.CustomRoutesReset(c.haproxy))
 	}
-
-	// global config-snippet
-	logger.Error(annotations.NewCfgSnippet(
-		annotations.ConfigSnippetOptions{
-			Name:    "backend-config-snippet",
-			Backend: utils.Ptr("configmap"),
-			Ingress: nil,
-		},
-	).
-		Process(c.store, c.store.ConfigMaps.Main.Annotations))
 
 	for _, handler := range c.beforeUpdateHandlers {
 		err = handler.Update(c.store, c.haproxy, c.annotations)
@@ -177,8 +180,6 @@ func (c *HAProxyController) updateHAProxy() {
 		instance.Reload("Custom Routes changed: %s", strings.Join(updated, "\n"))
 	}
 
-	c.gatewayManager.ManageGateway()
-
 	if !c.ready {
 		c.setToReady()
 	}
@@ -187,6 +188,9 @@ func (c *HAProxyController) updateHAProxy() {
 		logger.Error(handler.Update(c.store, c.haproxy, c.annotations))
 	}
 
+	// Rendering first lets returning endpoints cancel/reuse their tombstones.
+	// This sweep is deletion-only: endpoint worklists have already been consumed.
+	c.reconcilePendingServers()
 	fs.Writer.WaitUntilWritesDone()
 
 	err = c.haproxy.APIFinalCommitTransaction()
@@ -194,27 +198,29 @@ func (c *HAProxyController) updateHAProxy() {
 		c.prometheusMetricsManager.SetUnableSyncGauge()
 		logger.Error("unable to Sync HAProxy configuration !!")
 		logger.Error(err)
-		rerun, errCfgSnippet := annotations.CheckBackendConfigSnippetError(err, c.haproxy.Env.CfgDir)
-		logger.Error(errCfgSnippet)
+		rerun := c.disableRejectedCRs(err, filepath.Join(c.haproxy.Env.CfgDir, "failed"))
 		c.clean(true)
 		if rerun {
-			logger.Debug("disabling some config snippets because of errors")
-			// We need to replay all these resources.
-			c.store.SecretsProcessed = map[string]struct{}{}
-			c.store.BackendsProcessed = map[string]store.BackendOwner{}
-			c.store.RoutesProcessedByMapFile = map[string]map[string]store.RouteOwner{}
-			c.updateHAProxy()
-			return
+			return true
 		}
-		// If any error not from config snippet then pop the previous state of backends
+		// If any error not from a custom resource then pop the previous state of backends
 		logger.Error(c.haproxy.PopPreviousBackends())
-		return
+		if !reloadPending {
+			// Nothing was written: the retry asks again if the change is still there.
+			instance.Reset()
+		}
+		c.syncFailed = true
+		return false
 	}
 
-	if instance.NeedReload() {
-		fs.RunDelayedFuncs()
+	// HAProxy can restart without the controller, then loads maps and certificates from disk.
+	fs.RunDelayedFuncs()
+
+	if instance.ConsumeReload() {
 		var msg string
 		if msg, err = c.haproxy.Service("reload"); err != nil {
+			// A retry may produce the same file and not request a reload again.
+			instance.Reload("previous reload failed")
 			logger.Error(err)
 			c.prometheusMetricsManager.UpdateReloadMetrics(err)
 			errLines := strings.Split(msg, "\n")
@@ -227,33 +233,28 @@ func (c *HAProxyController) updateHAProxy() {
 			}
 
 			c.prometheusMetricsManager.SetUnableSyncGauge()
-			rerun, errCfgSnippet := annotations.CheckBackendConfigSnippetErrorOnReload(errors.New(msg), c.haproxy.Env.CfgDir)
-			logger.Error(errCfgSnippet)
+			rerun := c.disableRejectedCRs(errors.New(msg), c.haproxy.Env.CfgDir)
 			c.clean(true)
 			if rerun {
-				logger.Debug("disabling some config snippets because of errors")
-				// We need to replay all these resources.
-				c.store.SecretsProcessed = map[string]struct{}{}
-				c.store.BackendsProcessed = map[string]store.BackendOwner{}
-				c.store.RoutesProcessedByMapFile = map[string]map[string]store.RouteOwner{}
-				c.updateHAProxy()
-				return
+				return true
 			}
-			// If any error not from config snippet then pop the previous state of backends
+			// The file committed but the process did not accept it. Preserve store
+			// obligations exactly as for a failed commit; do not fall through to Clean.
 			logger.Error(c.haproxy.PopPreviousBackends())
-		} else {
-			logger.Info("HAProxy reloaded")
-			c.prometheusMetricsManager.UpdateReloadMetrics(err)
+			c.syncFailed = true
+			return false
 		}
-	} else if c.osArgs.DisableDelayedWritingOnlyIfReload {
-		// If the osArgs flag is set, then write the files to disk even if there is no reload of haproxy
-		fs.RunDelayedFuncs()
+		logger.Info("HAProxy reloaded")
+		c.prometheusMetricsManager.UpdateReloadMetrics(err)
 	}
 
 	c.clean(false)
 	// If transaction succeeds thenpush backends state for any future recover.
 	logger.Error(c.haproxy.PushPreviousBackends())
+	c.syncFailed = false
+	c.syncFailures, c.syncRetryDue = 0, time.Time{}
 	logger.Trace("HAProxy config sync ended")
+	return false
 }
 
 // setToRready exposes readiness endpoint
@@ -364,16 +365,13 @@ func (c *HAProxyController) clean(failedSync bool) {
 	c.haproxy.Clean()
 	// Need to do that even if transaction failed otherwise at fix time, they won't be reprocessed.
 	c.store.BackendsProcessed = map[string]store.BackendOwner{}
+	c.store.SectionsFromCR = map[string]store.CRRef{}
 	c.store.RoutesProcessedByMapFile = map[string]map[string]store.RouteOwner{}
 	logger.Error(c.setupHAProxyRules())
 	if !failedSync {
 		c.store.Clean()
-		annotations.Clean()
+		annotations.CleanCustomAnnotations()
 	}
-}
-
-func (c *HAProxyController) SetGatewayAPIInstalled(gatewayAPIInstalled bool) {
-	c.gatewayManager.SetGatewayAPIInstalled(gatewayAPIInstalled)
 }
 
 func (c *HAProxyController) manageIngress(ing *store.Ingress) {
@@ -404,7 +402,6 @@ func (c *HAProxyController) processIngressesWithMerge() {
 	// so the established ingress has precedence there too. The two go together: reversing
 	// the set without reversing the merge would give precedence to the newest ingress.
 	for _, namespace := range sortedByKey(c.store.Namespaces) {
-		c.store.SecretsProcessed = map[string]struct{}{}
 		// Iterate over services
 		for _, service := range sortedByKey(namespace.Services) {
 			ingressesOrderedList := c.store.IngressesByService[service.Namespace+"/"+service.Name]
@@ -544,7 +541,6 @@ func (c *HAProxyController) processIngressesDefaultImplementation() {
 	// Sorting does not resolve the conflict — Ingress.claimBackendMode reports it — but
 	// it makes the outcome reproducible and diagnosable.
 	for _, namespace := range sortedByKey(c.store.Namespaces) {
-		c.store.SecretsProcessed = map[string]struct{}{}
 		for _, ingResource := range sortedIngresses(namespace.Ingresses) {
 			if !namespace.Relevant && !ingResource.Faked {
 				// As we watch only for white-listed namespaces, we should not worry about iterating over

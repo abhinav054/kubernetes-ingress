@@ -70,6 +70,8 @@ spec:
       tcp_user_timeout: 0
       thread: all
       verify: optional
+    - address: 0.0.0.0:31024
+      level: admin
   set_var:
     - expr: int(100)
       name: proc.test2
@@ -109,7 +111,6 @@ spec:
     stick_counters: 0
     epoll_mask_events: []
   tune_quic_options:
-    frontend_conn_tx_buffers_limit: 7
     frontend_max_idle_timeout: 0
     frontend_max_streams_bidi: 8
     max_frame_loss: 10

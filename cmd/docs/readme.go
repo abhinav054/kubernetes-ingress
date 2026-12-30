@@ -34,14 +34,12 @@ var headerREADME = `
 - [Controller options](controller.md)
 - [Custom resource definitions](custom-resources.md)
 - [Annotations](annotations.md)
+- [Path-scoped security rules](path-scoped-security.md)
 - [Prometheus](prometheus.md)
 
 ### Lifecycle
 
 - [Lifecycle](lifecycle.md)
-
-#### Experimental
-- [Gateway API](gateway-api.md)
 
 #### Additional
 - [Supervisor](gopherd.md)

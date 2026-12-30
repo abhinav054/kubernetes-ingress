@@ -1,6 +1,8 @@
 package service
 
 import (
+	"fmt"
+
 	"github.com/haproxytech/client-native/v6/models"
 
 	"github.com/haproxytech/kubernetes-ingress/pkg/annotations/common"
@@ -22,6 +24,12 @@ func (a *TimeoutServer) GetName() string {
 }
 
 func (a *TimeoutServer) Process(k store.K8s, annotations ...map[string]string) error {
+	// shortcut: the ConfigMap is always the last map; the Defaults notice owns its scope
+	if len(annotations) > 1 && common.IsSet(a.name, annotations[:len(annotations)-1]...) {
+		utils.Once("deprecation-Backend-"+a.name, func() {
+			logger.Warningf("DEPRECATED: annotation %q will be removed in a future version, use the Backend custom resource instead", a.name)
+		})
+	}
 	input := common.GetValue(a.GetName(), annotations...)
 	if input == "" {
 		a.backend.ServerTimeout = nil
@@ -30,6 +38,9 @@ func (a *TimeoutServer) Process(k store.K8s, annotations ...map[string]string) e
 	timeout, err := utils.ParseTime(input)
 	if err != nil {
 		return err
+	}
+	if !common.ValidRule(common.BackendRule, fmt.Sprintf("timeout server %d", *timeout)) {
+		return fmt.Errorf("%s: HAProxy rejects the value '%s'", a.GetName(), input)
 	}
 	a.backend.ServerTimeout = timeout
 	return nil

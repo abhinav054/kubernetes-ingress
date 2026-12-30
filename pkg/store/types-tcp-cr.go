@@ -28,10 +28,6 @@ import (
 	"github.com/haproxytech/kubernetes-ingress/pkg/utils"
 )
 
-const (
-	TCPProtocolType string = "TCP"
-)
-
 type TCPResource struct {
 	CreationTimestamp time.Time `json:"creation_timestamp" yaml:"creation_timestamp"`
 	// ParentName is the name of TCP CR containing this TCP resource
@@ -47,6 +43,7 @@ type TCPResource struct {
 type TCPResourceList []*TCPResource
 
 type TCPs struct {
+	Generation   int64           `json:"generation,omitempty"`
 	Status       Status          `json:"status,omitempty"`
 	IngressClass string          `json:"ingress_class,omitempty"`
 	Namespace    string          `json:"namespace,omitempty"`

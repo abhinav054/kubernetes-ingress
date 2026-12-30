@@ -1,4 +1,4 @@
-active_version: 3.2
+active_version: 3.4
 image_arguments:
   - argument: --configmap
     description: Sets the ConfigMap object that defines global settings for the ingress controller. An empty ConfigMap is deployed by default and you can see its name by calling <code>kubectl get configmaps</code>. You can either override the default ConfigMap with your own object that uses the same name, or you can set this argument to point to a different ConfigMap. See the ConfigMap Options to learn which values you can store in the ConfigMap.
@@ -107,10 +107,9 @@ image_arguments:
           toto
           bidule
       ```
-      Pattern files are useful in [config-snippets](./README.md#config-snippet). Example:
+      Pattern files are useful with annotations that take them, like [deny-list](./annotations.md#deny-list). Example:
       ```
-      backend-config-snippet: |
-        http-request deny if !{ src -f patterns/ips }
+      deny-list: patterns/ips
       ```
     tip:
       - In order to use pattern files, the target file **should be prefixed with "patterns/"**
@@ -186,16 +185,12 @@ image_arguments:
       helm install haproxy haproxytech/kubernetes-ingress \
         --set-string "controller.extraArgs={--empty-ingress-class}"
   - argument: --gateway-controller-name
-    description: identifier of your controller to know which gatewayclass it will handle
+    description: "Removed, Gateway API support is no longer provided and the flag is ignored. Available up to version 3.2."
     values:
       - The name of the controllerName in GatewayClass
     version_min: "1.10"
+    version_max: "3.2"
     example: --gateway-controller-name=haproxy.org/gateway-controller
-    helm: |-
-      helm install intranet haproxytech/kubernetes-ingress \
-        --set controller.gatewayControllerName=haproxy.org/gateway-controller
-    related_docs:
-      - ./gateway-api.md
   - argument: --namespace-blacklist
     description: Namespaces that the ingress controller should not monitor for changes to pods and services.
     values:
@@ -497,6 +492,7 @@ image_arguments:
       - backend,frontend,global,all
       - If 'all' is present then all (backend, frontend, global) config snippets are disabled.
     version_min: "1.11"
+    version_max: "3.2"
     example: --disable-config-snippets=backend,frontend
   - argument: --disable-quic
     description: option to disable the quic binding used by default if a certificate is provided throug ssl-certificate annotation. Please be aware that the quic implementation is activated with the "limited-quic" global option. Please refer to the documentation for details.
@@ -518,7 +514,7 @@ image_arguments:
       args:
         - --quic-bind-port=4443
   - argument: --disable-writing-only-if-reload
-    description: Disable the delayed writing of files to disk ONLY in case of haproxy reload (= write files to disk even if no reload)
+    description: "Deprecated, has no effect. Map and certificate files are always written to disk. HAProxy can restart without the controller, and then loads them from disk."
     values:
       - Boolean value, just need to declare the flag to disable
     default: false
@@ -583,18 +579,29 @@ image_arguments:
     version_min: "3.2"
     example: --custom-validation-rules=haproxy-controller/example-validationrules
 groups:
-  config-snippet:
-    header: |-
-      - Insert raw HAProxy configuration in specific HAProxy config sections.
-      - There is **no data validation** done by Ingress Controller. If input is incorrect, HAProxy will fail to apply new configuration.
-      - It is possible to use [pattern files](controller.md/#--configmap-patternfiles) inside config snippets.
   CORS:
     header: |-
       - *Cross-Origin Resource Sharing (CORS) is an HTTP-header based mechanism that allows a server to indicate any other origins (domain, scheme, or port) than its own from which a browser should permit loading of resources.* -  [Mozilla Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS)
   access-control:
     header: |-
       - Access control is disabled by default
+      - Access control is evaluated on the request path, which has many equivalent spellings: used as the only
+        protection of a resource, it is a filter, not an access control. The limitation, the aliases it leaves open
+        and the workarounds are documented in `documentation/path-scoped-security.md`.
       - Access control can be set for all traffic (annotation on configmap) or for a set of hosts (annotation on ingress)
+      - An invalid non-empty access-control list denies the affected route. An invalid main ConfigMap list denies access globally.
+      - Pattern references require a key in the ConfigMap configured by `--configmap-patternfiles`.
+      - Each non-empty, non-comment pattern line must contain a valid IP address or CIDR.
+  authentication:
+    header: |-
+      - Authentication is evaluated on the request path, which has many equivalent spellings: used as the only
+        protection of a resource, it is a filter, not an access control. The limitation, the aliases it leaves open
+        and the workarounds are documented in `documentation/path-scoped-security.md`.
+  config-snippet:
+    header: |-
+      - Insert raw HAProxy configuration in specific HAProxy config sections.
+      - There is **no data validation** done by Ingress Controller. If input is incorrect, HAProxy will fail to apply new configuration.
+      - It is possible to use [pattern files](controller.md/#--configmap-patternfiles) inside config snippets.
   https:
     header: |-
       - [SSL offloading/decryption](#ssl-offloading) will be automatically enabled if valid SSL certificates are provided.
@@ -647,6 +654,8 @@ annotations:
     example:
       - "auth-type: basic-auth"
       - "auth-secret: default/haproxy-credentials"
+    related_docs:
+      - ./path-scoped-security.md
   - title: auth-secret
     type: string
     group: authentication
@@ -655,8 +664,16 @@ annotations:
     description:
       - Selects the Kubernetes Secret where authentication data can be found.
     tip:
-      - Encrypted passwords are evaluated using the crypt(3) function, so depending on the system's capabilities, different algorithms are supported.
+      - HAProxy evaluates encrypted passwords with the crypt(3) function.
       - Unencrypted passwords (used with HAProxy [insecure-password](https://docs.haproxy.org/2.8/configuration.html#3.4-user) ) **are not accepted**.
+      - Usernames and passwords cannot contain spaces, control characters, `#`, quotes, or backslashes. Invalid credentials are ignored.
+      - One trailing LF in a password is removed for compatibility. Additional trailing control characters are invalid.
+      - "Accepted password formats are DES (13 characters), MD5 (`$1$`), SHA-256 (`$5$`), SHA-512 (`$6$`) and bcrypt (`$2a$`, `$2b$`, `$2y$`)."
+      - "The controller ignores users with any other format and logs a warning."
+      - "yescrypt (`$y$`) is **not accepted**. Some `mkpasswd` versions use it by default. Use `mkpasswd -m sha-512` or `openssl passwd -6`."
+      - "SHA-256 and SHA-512 accept `rounds=` from 1000 to 1000000. bcrypt accepts a cost from 4 to 12."
+      - "The controller ignores users whose hash is outside these limits. Such a hash would stall every configuration update."
+      - Outside an Ingress, the Secret path must include its namespace.
     values:
       - |-
         The annotation format is a secret path *namespace/secretName*. If the namespace is omitted (path is only *secretName*) then the ingress namespace will be used.
@@ -689,7 +706,8 @@ annotations:
     default: "Protected Content"
     description:
       - Provides the HTTP Authentication Realm
-    tip: []
+    tip:
+      - The realm cannot contain quotes, braces, backslashes, or `$`.
     values:
       - Realm name
     applies_to:
@@ -709,7 +727,7 @@ annotations:
       - The value is treated as a pattern file (see `--configmap-patternfiles`) if it starts with `patterns/`. It should consist of a list of IPs or CIDRs, one per line.
     values:
       - Comma-separated list of IP addresses and/or CIDR ranges
-      - Path to a pattern file, e.g. `pattern/ips`
+      - Path to a pattern file, e.g. `patterns/ips`
     applies_to:
       - configmap
       - ingress
@@ -726,12 +744,14 @@ annotations:
       - The value is treated as a pattern file (see `--configmap-patternfiles`) if it starts with `patterns/`. It should consist of a list of IPs or CIDRs, one per line.
     values:
       - Comma-separated list of IP addresses and/or CIDR ranges
-      - Path to a pattern file, e.g. `pattern/ips`
+      - Path to a pattern file, e.g. `patterns/ips`
     applies_to:
       - configmap
       - ingress
     version_min: "1.11"
     example: [ 'deny-list: "192.168.1.0/24, 192.168.2.100"' ]
+    related_docs:
+      - ./path-scoped-security.md
   - title: abortonclose
     type: bool
     group: backend-checks
@@ -921,6 +941,9 @@ annotations:
       - Sets the `Access-Control-Allow-Origin` response header to tell browsers which origin is allowed to access the requested resource.
     tip:
       - With "regex" value, it is possible to allow a list of origins. If one of them matches the request Origin header it will be returned to the client.
+      - The regex must be one token without spaces or quotes. It cannot start with `-` or end with a backslash.
+      - A `\x` escape must have two hexadecimal digits and must not encode a brace or a control character.
+      - The controller asks HAProxy to compile the regex. It ignores the annotation when HAProxy rejects the regex.
     values:
       - Wildcard `*`, allow access form any origin.
       - Regex, regex should match an origin (request Origin header) in the format `<scheme> "://" <hostname> [ ":" <port> ]` if the origin is matched then it will be the value of `Access-Control-Allow-Origin`.
@@ -1034,6 +1057,7 @@ annotations:
     applies_to:
       - configmap
     version_min: "1.5"
+    version_max: "3.2"
     example_configmap: |-
       global-config-snippet: |
         ssl-default-bind-options no-sslv3 no-tlsv10 no-tlsv11
@@ -1056,6 +1080,7 @@ annotations:
     applies_to:
       - configmap
     version_min: "1.6"
+    version_max: "3.2"
     example_configmap: |-
       frontend-config-snippet: |
         unique-id-format %{+X}o\ %ci:%cp_%fi:%fp_%Ts_%rt:%pid
@@ -1073,6 +1098,7 @@ annotations:
     applies_to:
       - configmap
     version_min: "1.6"
+    version_max: "3.2"
     example_configmap: |-
       stats-config-snippet: |
         stats auth foo:test
@@ -1091,6 +1117,7 @@ annotations:
       - ingress
       - service
     version_min: "1.5"
+    version_max: "3.2"
     example:
       - |-
         backend-config-snippet: |
@@ -1156,9 +1183,10 @@ annotations:
     default: "null"
     description:
       - Set the source IP from a header rather than the L3 connection.
-    tip: []
+    tip:
+      - The name must be a valid HTTP header field name without quotes or `$`.
     values:
-      - "any header name"
+      - "HTTP header name"
     applies_to:
       - configmap
       - ingress
@@ -1386,7 +1414,10 @@ annotations:
     default: ""
     description:
       - Replaces the entire URL path with the given value.
-    tip: []
+    tip:
+      - Each parameter must be one word without quotes and must not end with a backslash.
+      - A `\x` escape must have two hexadecimal digits and must not encode a control character.
+      - The controller asks HAProxy to compile the regular expression. It ignores the annotation when HAProxy rejects it.
     values:
       - A single path, such as "/", to turn any path into "/"
       - Two parameters. A regular expression to match and a path to replace it with.
@@ -1542,6 +1573,7 @@ annotations:
     tip:
       - When both rate limiting and a whitelist are configured, only clients NOT in
         the whitelist will be subject to rate limiting.
+      - Pattern references require a declared `--configmap-patternfiles` ConfigMap key with valid IP or CIDR lines.
     values:
       - Comma-separated list of IP addresses and/or CIDR ranges (e.g., `10.0.0.0/8,
         192.168.1.100`)
@@ -1573,6 +1605,8 @@ annotations:
     tip:
       - Captures samples of the request using [sample expression](#sample-expression)
         and log them in HAProxy traffic logs.
+      - The controller rejects sample expressions containing unsafe syntax.
+      - Expressions cannot contain quotes, and arguments cannot contain spaces.
       - '**Important**: When capturing headers that may contain commas (like `User-Agent`),
         use `req.fhdr(header-name)` instead of `hdr(header-name)`. The `hdr()` function
         splits values on commas, which can result in truncated or malformed log entries.
@@ -1633,6 +1667,7 @@ annotations:
         you want to change the Host header this will impact HAProxy decision on which
         service/backend to use (based on matching Host against ingress rules). In order
         to set the Host header after service selection, use [set-host](#set-host) annotation.
+      - Header values cannot be empty or contain backslashes, `$`, or control characters.
     values:
       - The name of the field, following by its value, e.g. Ingress-ID abcd123
       - Multiple headers can be set using a multiline YAML string
@@ -1666,6 +1701,7 @@ annotations:
     tip:
       - HTTP redirection code is settable with `request-redirect-code` annotation.
       - Port alone is not allowed.
+      - The value must be one token without spaces, braces, quotes, or backslashes.
     values:
       - host
       - host:port
@@ -1697,7 +1733,8 @@ annotations:
     default: ""
     description:
       - Sets an HTTP header in the response before it is passed to the client.
-    tip: []
+    tip:
+      - Header values cannot be empty or contain backslashes, `$`, or control characters.
     values:
       - The name of the field, following by its value, e.g. Cache-Control "no-store,no-cache,private"
       - Multiple headers can be set using a multiline YAML string
@@ -1730,6 +1767,11 @@ annotations:
       - Insert a custom route (use_backend rule) to route ingress traffic to the annotated service based on the provided ACL.
     tip:
       - In order for the service to be handled by the Ingress Controller, it is still mandatory to put it in an ingress rule. Using only `route-acl` won't be enough.
+      - The ACL cannot contain braces, quotes, `#`, or control characters. It cannot end with a flag or a backslash.
+      - The ACL cannot use the `-f` flag, the `env` fetch, a `map` converter, `set-var`, `unset-var` or `dump_all_vars`.
+      - A `\x` escape must have two hexadecimal digits and must not encode a brace or a control character.
+      - Ingress paths routed with this annotation cannot contain spaces, quotes, or invalid backslash escapes.
+      - A path that is not `Exact` is used as a regular expression. The controller skips the route when HAProxy rejects it.
       - |
           Note that this annotation is not compatible with an Ingress having multiple paths that will match a request.
           Without this annotation, the precedence  is given first to the longest matching path.
@@ -1844,7 +1886,8 @@ annotations:
     default: ""
     description:
       - Sets the Host header to send to backend services.
-    tip: []
+    tip:
+      - The value must be one token without spaces, braces, quotes, or backslashes.
     values:
       - The value of the Host header
     applies_to:
@@ -2339,7 +2382,7 @@ annotations:
       - The value is treated as a pattern file (see `--configmap-patternfiles`) if it starts with `patterns/`. It should consist of a list of IPs or CIDRs, one per line.
     values:
       - Comma-separated list of IP addresses and/or CIDR ranges
-      - Path to a pattern file, e.g. `pattern/ips`
+      - Path to a pattern file, e.g. `patterns/ips`
     applies_to:
       - configmap
       - ingress
@@ -2356,12 +2399,14 @@ annotations:
       - The value is treated as a pattern file (see `--configmap-patternfiles`) if it starts with `patterns/`. It should consist of a list of IPs or CIDRs, one per line.
     values:
       - Comma-separated list of IP addresses and/or CIDR ranges
-      - Path to a pattern file, e.g. `pattern/ips`
+      - Path to a pattern file, e.g. `patterns/ips`
     applies_to:
       - configmap
       - ingress
     version_min: "1.11"
     example: ['allow-list: "192.168.1.0/24, 192.168.2.100"']
+    related_docs:
+      - ./path-scoped-security.md
   - title: tls-alpn
     type: string
     group: https

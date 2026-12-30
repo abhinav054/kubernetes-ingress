@@ -21,7 +21,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 
 	//nolint:gosec
@@ -125,8 +124,6 @@ func main() {
 	}
 	logger.ShowFilename(true)
 
-	annotations.DisableConfigSnippets(osArgs.DisableConfigSnippets)
-
 	// backwards compatibility with 1.7
 	if osArgs.PprofEnabled && osArgs.ControllerPort == 0 {
 		osArgs.ControllerPort = 6060
@@ -153,13 +150,10 @@ func main() {
 	eventChan := make(chan k8ssync.SyncDataEvent, chanSize)
 	stop := make(chan struct{})
 
-	publishService := getNamespaceValue(osArgs.PublishService)
-
 	s := store.NewK8sStore(osArgs)
 	k := k8s.New(
 		osArgs,
 		s.NamespacesAccess.Whitelist,
-		publishService,
 	)
 
 	if osArgs.Test {
@@ -172,14 +166,9 @@ func main() {
 		WithStore(s).
 		WithClientSet(k.GetClientset()).
 		WithCRClientV3(k.GetCRClientV3()).
-		WithRestClientSet(k.GetRestClientset()).
 		WithArgs(osArgs).Build()
 
-	isGatewayAPIInstalled := k.IsGatewayAPIInstalled(osArgs.GatewayControllerName)
-
-	c.SetGatewayAPIInstalled(isGatewayAPIInstalled)
-
-	go k.MonitorChanges(eventChan, stop, osArgs, isGatewayAPIInstalled)
+	go k.MonitorChanges(eventChan, stop, osArgs)
 	go c.Start()
 	// Catch QUIT signals
 	signalC := make(chan os.Signal, 1)
@@ -216,10 +205,6 @@ func logInfo(logger utils.Logger, osArgs utils.OSArgs) bool {
 	logger.Printf("ConfigMap: %s", osArgs.ConfigMap)
 	logger.Printf("Ingress class: %s", osArgs.IngressClass)
 	logger.Printf("Empty Ingress class: %t", osArgs.EmptyIngressClass)
-	if osArgs.GatewayControllerName != "" {
-		// display log message only if Gateway API is used
-		logger.Printf("Gateway API controller name: %s", osArgs.GatewayControllerName)
-	}
 	logger.Printf("Publish service: %s", osArgs.PublishService)
 	if osArgs.DefaultBackendService.String() != "" {
 		logger.Printf("Default backend service: %s", osArgs.DefaultBackendService)
@@ -254,11 +239,8 @@ func logInfo(logger utils.Logger, osArgs utils.OSArgs) bool {
 	if osArgs.ConfigMapPatternFiles.Name != "" {
 		logger.Printf("Pattern files provided in '%s'", osArgs.ConfigMapPatternFiles)
 	}
-	if osArgs.DisableConfigSnippets != "" {
-		logger.Printf("Disabling config snippets for [%s]", osArgs.DisableConfigSnippets)
-	}
 	if osArgs.DisableDelayedWritingOnlyIfReload {
-		logger.Print("Disabling the delayed writing of files to disk only in case of haproxy reload (write to disk even if no reload)")
+		logger.Warning("--disable-writing-only-if-reload is DEPRECATED and has no effect: files are always written to disk")
 	}
 	logger.Debugf("Kubernetes Informers resync period: %s", osArgs.CacheResyncPeriod.String())
 	logger.Printf("Controller initial sync period: %s", osArgs.InitialSyncPeriod.String())
@@ -276,16 +258,4 @@ func logInfo(logger utils.Logger, osArgs utils.OSArgs) bool {
 	logger.Error(err)
 	logger.Printf("Running on %s", hostname)
 	return false
-}
-
-func getNamespaceValue(name string) *utils.NamespaceValue {
-	parts := strings.Split(name, "/")
-	var result *utils.NamespaceValue
-	if len(parts) == 2 {
-		result = &utils.NamespaceValue{
-			Namespace: parts[0],
-			Name:      parts[1],
-		}
-	}
-	return result
 }

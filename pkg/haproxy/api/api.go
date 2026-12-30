@@ -46,12 +46,15 @@ type HAProxyClient interface { //nolint:interfacebloat
 	BackendCreateOrUpdate(backend models.BackendBase) (map[string][]interface{}, bool)
 	BackendDelete(backendName string)
 	BackendDeleteAllUnnecessary() ([]string, error)
-	BackendCfgSnippetSet(backendName string, value []string) error
+	BackendCustomAnnotationsSet(backendName string, value []string) error
 	BackendRuleDeleteAll(backend string)
-	BackendServerDeleteAll(backendName string) error
 	BackendServerCreate(backendName string, data models.Server) error
 	BackendServerCreateOrUpdate(backendName string, data models.Server) error
 	BackendServerRuntimeCreate(backend *models.Backend, data models.Server, sectionDefaults *models.DefaultServer) error
+	BackendServerRuntimeGet(backendName string, serverName string) (*models.RuntimeServer, error)
+	BackendServerRuntimeDisable(backendName string, serverName string) error
+	BackendServerRuntimeEnable(backendName string, serverName string) error
+	BackendServerRuntimeDelete(backendName string, serverName string) error
 	BackendServerEdit(backendName string, data models.Server) error
 	BackendServerDelete(backendName string, serverName string) error
 	BackendServerGet(serverName, backendNa string) (*models.Server, error)
@@ -62,8 +65,8 @@ type HAProxyClient interface { //nolint:interfacebloat
 	DefaultsPushConfiguration(models.Defaults) error
 	ExecuteRaw(command string) (result string, err error)
 	Filter
-	FrontendCfgSnippetSet(frontendName string, value []string) error
-	FrontendCfgSnippetApply() error
+	FrontendCustomAnnotationsSet(frontendName string, value []string) error
+	FrontendCustomAnnotationsApply() error
 	FrontendCreate(frontend models.FrontendBase) error
 	FrontendDelete(frontendName string) error
 	FrontendDeletePending() error
@@ -81,7 +84,6 @@ type HAProxyClient interface { //nolint:interfacebloat
 	GlobalPushLogTargets(models.LogTargets) error
 	GlobalGetConfiguration() (*models.Global, error)
 	GlobalPushConfiguration(models.Global) error
-	GlobalCfgSnippet(snippet []string) error
 	GetMap(mapFile string) (*models.Map, error)
 	HTTPRequestRule
 	HTTPResponseRule
@@ -100,6 +102,8 @@ type HAProxyClient interface { //nolint:interfacebloat
 	SetServerAddrAndState([]RuntimeServerData) error
 	SetAuxCfgFile(auxCfgFile string)
 	SyncBackendSrvs(backend *store.RuntimeBackend) error
+	DeleteMaintServers(backend *store.RuntimeBackend) error
+	DeleteRuntimeServers(backend *store.RuntimeBackend) (deleted bool, err error)
 	UserListDeleteAll() error
 	UserListExistsByGroup(group string) (bool, error)
 	UserListCreateByGroup(group string, userPasswordMap map[string][]byte) error
@@ -123,15 +127,17 @@ type CertAuth interface {
 	CertAuthEntryCreate(filename string) error
 	CertAuthEntrySet(filename string, payload []byte) error
 	CertAuthEntryCommit(filename string) error
+	CertAuthEntryAbort(filename string) error
+	CertAuthEntryDelete(filename string) error
 	CertEntryAbort(filename string) error
 	CertEntryDelete(filename string) error
 }
 
 type Backend struct { // use same names as in client native v6
 	models.Backend
-	ConfigSnippets []string
-	Permanent      bool
-	Used           bool
+	CustomAnnotations []string
+	Permanent         bool
+	Used              bool
 }
 
 // backendSnapshot is the serialization form of Backend, used to save and restore
@@ -144,27 +150,27 @@ type Backend struct { // use same names as in client native v6
 // field the controller owns. Referencing the model through a named field keeps
 // the promoted methods scoped to it and makes the round-trip lossless.
 type backendSnapshot struct {
-	Backend        models.Backend `json:"backend"`
-	ConfigSnippets []string       `json:"config_snippets,omitempty"`
-	Permanent      bool           `json:"permanent"`
-	Used           bool           `json:"used"`
+	Backend           models.Backend `json:"backend"`
+	CustomAnnotations []string       `json:"custom_annotations,omitempty"`
+	Permanent         bool           `json:"permanent"`
+	Used              bool           `json:"used"`
 }
 
 func newBackendSnapshot(backend Backend) backendSnapshot {
 	return backendSnapshot{
-		Backend:        backend.Backend,
-		ConfigSnippets: backend.ConfigSnippets,
-		Permanent:      backend.Permanent,
-		Used:           backend.Used,
+		Backend:           backend.Backend,
+		CustomAnnotations: backend.CustomAnnotations,
+		Permanent:         backend.Permanent,
+		Used:              backend.Used,
 	}
 }
 
 func (snapshot backendSnapshot) toBackend() Backend {
 	return Backend{
-		Backend:        snapshot.Backend,
-		ConfigSnippets: snapshot.ConfigSnippets,
-		Permanent:      snapshot.Permanent,
-		Used:           snapshot.Used,
+		Backend:           snapshot.Backend,
+		CustomAnnotations: snapshot.CustomAnnotations,
+		Permanent:         snapshot.Permanent,
+		Used:              snapshot.Used,
 	}
 }
 
@@ -280,7 +286,7 @@ type TCPCheck interface {
 
 type Frontend struct {
 	models.Frontend
-	ConfigSnippets []string
+	CustomAnnotations []string
 }
 
 type clientNative struct {
@@ -351,6 +357,8 @@ func (c *clientNative) APIStartTransaction() error {
 
 	hash, err := c.computeConfigurationHash(configuration)
 	if err != nil {
+		// Callers only dispose after a successful start.
+		c.APIDisposeTransaction()
 		return err
 	}
 	c.configurationHashAtTransactionStart = hash
@@ -404,7 +412,7 @@ func (c *clientNative) APIFinalCommitTransaction() error {
 	for backendName, backend := range c.backends {
 		errs.Add(c.processBackend(&backend.Backend, configuration))
 		errs.AddErrors(c.processServers(backendName, configuration))
-		errs.Add(c.processConfigSnippets(backendName, backend.ConfigSnippets, configuration))
+		errs.Add(c.processCustomAnnotations(backendName, backend.CustomAnnotations, configuration))
 		errs.AddErrors(c.processACLs(backendName, backend.ACLList, configuration))
 		errs.AddErrors(c.processHTTPRequestRules(backendName, backend.HTTPRequestRuleList, configuration))
 		errs.AddErrors(c.processHTTPResponseRules(backendName, backend.HTTPResponseRuleList, configuration))
@@ -446,8 +454,16 @@ func (c *clientNative) APIFinalCommitTransaction() error {
 }
 
 func (c *clientNative) APIDisposeTransaction() {
+	// A transaction neither committed nor deleted, e.g. after an error, would stay in memory.
+	// Deleting a committed or already deleted transaction is a no-op.
+	if c.activeTransaction != "" {
+		if configuration, err := c.nativeAPI.Configuration(); err == nil {
+			logger.Error(configuration.DeleteTransaction(c.activeTransaction))
+		}
+	}
 	logger.ResetFields()
 	c.activeTransaction = ""
+	rutracker.GetRuntimeUpdateTracker().Reset()
 }
 
 func (c *clientNative) SetAuxCfgFile(auxCfgFile string) {
@@ -485,6 +501,13 @@ func (c *clientNative) processServers(backendName string, configuration configur
 				errs.Add(errEditServer)
 			}
 		} else {
+			// A MAINT entry created in the file is removed again by
+			// BackendServersDeleteAllInMaint in this same commit: the committed file
+			// does not change and the running process was already converged through
+			// the socket (disabled, or disabled and retried later), so no reload is needed.
+			if server.Maintenance == "enabled" {
+				continue
+			}
 			// Skip the reload when the runtime already created this server.
 			tracker := rutracker.GetRuntimeUpdateTracker()
 			status := tracker.GlobalStatusForServer(backendName, server.Name)
@@ -497,14 +520,14 @@ func (c *clientNative) processServers(backendName string, configuration configur
 	return errs
 }
 
-func (c *clientNative) processConfigSnippets(backendName string, configSnippets []string, configuration configuration.Configuration) error {
-	// Same for backend configsnippets.
+func (c *clientNative) processCustomAnnotations(backendName string, customAnnotations []string, configuration configuration.Configuration) error {
+	// Client-native has no structured model for custom annotations: they go through the config-snippet parser directive.
 	config, err := configuration.GetParser(c.activeTransaction)
 	if err != nil {
 		return err
 	}
-	if len(configSnippets) > 0 {
-		return config.Set("backend", backendName, "config-snippet", types.StringSliceC{Value: configSnippets})
+	if len(customAnnotations) > 0 {
+		return config.Set("backend", backendName, "config-snippet", types.StringSliceC{Value: customAnnotations})
 	}
 	return config.Set("backend", backendName, "config-snippet", nil)
 }

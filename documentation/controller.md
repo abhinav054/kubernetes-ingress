@@ -22,7 +22,6 @@ Image can be run with arguments:
 | [`--default-ssl-certificate`](#--default-ssl-certificate) |  |
 | [`--ingress.class`](#--ingressclass) |  |
 | [`--empty-ingress-class`](#--empty-ingress-class) | `false` |
-| [`--gateway-controller-name`](#--gateway-controller-name) |  |
 | [`--namespace-blacklist`](#--namespace-blacklist) |  |
 | [`--namespace-whitelist`](#--namespace-whitelist) |  |
 | [`--publish-service`](#--publish-service) |  |
@@ -54,10 +53,7 @@ Image can be run with arguments:
 | [`--disable-service-external-name`](#--disable-service-external-name) | `false` |
 | [`--localpeer-port`](#--localpeer-port) | `10000` |
 | [`--with-gopherd`](#--with-gopherd) |  |
-| [`--with-pebble`](#--with-pebble) |  |
-| [`--with-s6-overlay`](#--with-s6-overlay) |  |
 | [`--channel-size`](#--channel-size) | `600` |
-| [`--disable-config-snippets`](#--disable-config-snippets) |  |
 | [`--disable-quic`](#--disable-quic) | `false` |
 | [`--quic-announce-port`](#--quic-announce-port) |  |
 | [`--quic-bind-port`](#--quic-bind-port) |  |
@@ -221,10 +217,9 @@ data:
     toto
     bidule
 ```
-Pattern files are useful in [config-snippets](./README.md#config-snippet). Example:
+Pattern files are useful with annotations that take them, like [deny-list](./annotations.md#deny-list). Example:
 ```
-backend-config-snippet: |
-  http-request deny if !{ src -f patterns/ips }
+deny-list: patterns/ips
 ```
 
   :information_source: In order to use pattern files, the target file **should be prefixed with "patterns/"**
@@ -397,28 +392,6 @@ Example:
 ```yaml
 --empty-ingress-class
 ```
-
-<p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
-
-***
-
-### `--gateway-controller-name`
-
-  identifier of your controller to know which gatewayclass it will handle
-
-Possible values:
-
-- The name of the controllerName in GatewayClass
-
-Example:
-
-```yaml
---gateway-controller-name=haproxy.org/gateway-controller
-```
-
-Related documentation:
-
-- [gateway-api.md](./gateway-api.md)
 
 <p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
 
@@ -1013,50 +986,6 @@ Related documentation:
 
 ***
 
-### `--with-pebble`
-
-  Deprecated, use --with-gopherd instead. Use pebble to start/stop/reload HAProxy. A deprecation warning is logged and support will be removed in a future release.
-
-Possible values:
-
-- this is boolean flag
-
-Example:
-
-```yaml
---with-pebble
-```
-
-Related documentation:
-
-- [gopherd.md](./gopherd.md)
-
-<p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
-
-***
-
-### `--with-s6-overlay`
-
-  Deprecated, use --with-gopherd instead. Use s6 overlay to start/stop/reload HAProxy. A deprecation warning is logged and support will be removed in a future release.
-
-Possible values:
-
-- this is boolean flag
-
-Example:
-
-```yaml
---with-s6-overlay
-```
-
-Related documentation:
-
-- [gopherd.md](./gopherd.md)
-
-<p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
-
-***
-
 ### `--channel-size`
 
   Sets the size of controller buffers used to receive and send k8s events.
@@ -1071,26 +1000,6 @@ Example:
 
 ```yaml
 --channel-size=10000
-```
-
-<p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
-
-***
-
-### `--disable-config-snippets`
-
-  Allow to disable one or several of the following config snippets: backend, frontend, global.
-
-Possible values:
-
-- Comma separated list of the kind of config snippets to disable. Possible values in the list are
-- backend,frontend,global,all
-- If 'all' is present then all (backend, frontend, global) config snippets are disabled.
-
-Example:
-
-```yaml
---disable-config-snippets=backend,frontend
 ```
 
 <p align='right'><a href='#haproxy-kubernetes-ingress-controller'>:arrow_up_small: back to top</a></p>
@@ -1153,7 +1062,7 @@ args:
 
 ### `--disable-writing-only-if-reload`
 
-  Disable the delayed writing of files to disk ONLY in case of haproxy reload (= write files to disk even if no reload)
+  Deprecated, has no effect. Map and certificate files are always written to disk. HAProxy can restart without the controller, and then loads them from disk.
 
 Possible values:
 

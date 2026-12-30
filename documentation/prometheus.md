@@ -18,15 +18,18 @@ Then point the controller to this secret by adding the `prometheus-endpoint-auth
 prometheus-endpoint-auth-secret: haproxy-controller/prometheus-credentials
 ```
 
+The hash is mandatory: a password stored in clear text is refused, the user is skipped with an error in the controller logs, and the endpoint keeps answering `401` for them. The other users of the secret are unaffected. Leading and trailing whitespace in the stored hash is ignored. A hash with more than 100000 rounds (`mkpasswd -R`) is refused the same way: every request to the endpoint hashes the password with that many rounds.
+
 
 ## Metrics
 
-On top of the prometheus provided metrics, we added these three ones:
+On top of the prometheus provided metrics, we added these ones:
 ```
 haproxy_reloads_total: The number of haproxy reloads partitioned by result (success/failure)
 haproxy_restarts_total: The number of haproxy restarts partitioned by result (success/failure)
 haproxy_runtime_socket_connections_total: The number of haproxy runtime socket connections partitioned by object (server/map) and result (success/failure)
 haproxy_unable_to_sync_configuration 1 = there's a pending haproxy configuration that is not valid so not applicable, 0 = haproxy configuration applied
+haproxy_rejected_custom_resource_generation: The generation of a custom resource HAProxy rejected and the controller set aside, partitioned by kind, namespace and name; the series disappears once the resource is edited or deleted
 ```
 
 
@@ -50,4 +53,7 @@ haproxy_runtime_socket_connections_total{object="server",result="success"} 50
 # HELP haproxy_unable_to_sync_configuration 1 = there's a pending haproxy configuration that is not valid so not applicable, 0 = haproxy configuration applied
 # TYPE haproxy_unable_to_sync_configuration gauge
 haproxy_unable_to_sync_configuration 1
+# HELP haproxy_rejected_custom_resource_generation The generation of a custom resource HAProxy rejected and the controller set aside, partitioned by kind, namespace and name; the series disappears once the resource is edited or deleted
+# TYPE haproxy_rejected_custom_resource_generation gauge
+haproxy_rejected_custom_resource_generation{kind="Backend",name="api",namespace="default"} 3
 ```
